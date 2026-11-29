@@ -71,15 +71,13 @@ if (process.env.SCENARIO === 'windows_quote') {
   const path = require('node:path');
   Object.defineProperty(process, 'platform', { value: 'win32' });
   Object.defineProperty(process, 'arch', { value: 'x64' });
-  require('child_process').execFileSync = (program, args) => {
+  require('child_process').execFileSync = (program, args, options) => {
     assert.equal(program, 'powershell');
     assert.deepEqual(args.slice(0, 3), ['-NoProfile', '-NonInteractive', '-Command']);
     const setup = "$ErrorActionPreference = 'Stop'; Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Archive'); ";
-    assert.ok(args[3].startsWith(setup), args[3]);
-    const match = /^Expand-Archive -Force -LiteralPath '((?:[^']|'')*)' -DestinationPath '((?:[^']|'')*)'$/.exec(args[3].slice(setup.length));
-    assert.ok(match, args[3]);
-    const source = match[1].replace(/''/g, "'");
-    const destination = match[2].replace(/''/g, "'");
+    assert.equal(args[3], setup + 'Expand-Archive -Force -LiteralPath $env:COVEN_NPM_ARCHIVE -DestinationPath .');
+    const source = options.env.COVEN_NPM_ARCHIVE;
+    const destination = options.cwd;
     assert.ok(source.startsWith(process.env.TEMP + path.sep), source);
     assert.equal(path.dirname(destination), path.join(fs.realpathSync(path.dirname(process.argv[1])), 'native'));
     fs.mkdirSync(destination, { recursive: true });

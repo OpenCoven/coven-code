@@ -1,7 +1,7 @@
 param([Parameter(Mandatory)][string]$ReleaseDir)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-$root = Join-Path $env:RUNNER_TEMP "Coven QA/O'Brien"
+$root = Join-Path $env:RUNNER_TEMP "Coven QA/O'Brien’s"
 $name = 'coven-code-windows-x86_64.zip'
 $archive = Join-Path $ReleaseDir $name
 $preload = Join-Path $PSScriptRoot 'windows-npm-install-source.cjs'
