@@ -12,10 +12,10 @@ name: All required
 #     success, skipped or neutral (failed, cancelled, timed out, ...);
 #   - passes once all of them have completed and the set is unchanged
 #     across two polls.
-# Only the latest run of each workflow per event (the pull_request run, a
-# manual dispatch on the branch, CodeQL's dynamic run), and only that run's
-# jobs, count. Runs are found by head commit, so two pull requests with the
-# same head share them. Commit statuses (the statuses API) are not read.
+# An identifiable re-run supersedes its predecessor for the same PR, event
+# and branch. When GitHub cannot identify a single PR for a pull_request
+# run, retain each run on that head. Separate commit statuses such as Vercel
+# need their own merge check.
 #
 # The result is final for its run. After re-running a job elsewhere, re-run
 # this workflow too; it waits for the re-run to finish (a failed job from the
@@ -91,18 +91,27 @@ jobs:
             runs=$(gh api --paginate "$api/actions/runs?head_sha=$HEAD_SHA&per_page=100" \
                      --jq '.workflow_runs[]' |
                    jq -s --argjson self "$self_workflow" '
-                     map(select(.workflow_id != $self))
-                     | group_by([.workflow_id, .event]) | map(max_by(.id))
-                     | map({kind: "workflow", id, status, conclusion,
+                     # One head may be tested against different base branches.
+                     # Empty or ambiguous PR associations cannot supersede a run.
+                     def identity:
+                       [.workflow_id, .event, .head_repository.id, .head_branch,
+                        if .event != "pull_request" then null
+                        elif (.pull_requests | length) == 1 then ["pr", .pull_requests[0].number]
+                        else ["run", .id] end];
+                     map(.check_suite_id) as $all
+                     | map(select(.workflow_id != $self))
+                     | group_by(identity) | map(max_by(.id))
+                     | {excluded: ($all - map(.check_suite_id)),
+                        active: map({kind: "workflow", id, status, conclusion,
                             name: ((.name // "") | gsub("[\\r\\n|\\[\\]]"; " ")),
                             url: .html_url, suite: .check_suite_id,
-                            started: (.run_started_at // "")})') || return 1
+                            started: (.run_started_at // "")})}') || return 1
             checks=$(gh api --paginate "$api/commits/$HEAD_SHA/check-runs?filter=all&per_page=100" \
                        --jq '.check_runs[]' |
                      jq -s --argjson runs "$runs" --argjson good "$good" '
-                       ($runs | map({key: (.suite | tostring), value: .}) | from_entries) as $parent
+                       ($runs.active | map({key: (.suite | tostring), value: .}) | from_entries) as $parent
                        | map(select(.app.slug != "github-actions"
-                                    or $parent[.check_suite.id | tostring] != null))
+                                    or (.check_suite.id as $suite | $runs.excluded | index($suite) == null)))
                        | group_by(if .app.slug == "github-actions"
                                   then [.check_suite.id, .name]
                                   else [.app.id, .name] end)
@@ -117,7 +126,7 @@ jobs:
                        | map({kind: "check", id, status, conclusion,
                               name: ((.name // "") | gsub("[\\r\\n|\\[\\]]"; " ")),
                               url: .html_url})') || return 1
-            jq -n --argjson a "$runs" --argjson b "$checks" '$a + $b'
+            jq -n --argjson a "$runs" --argjson b "$checks" '$a.active + $b'
           }
 
           report() {
@@ -135,6 +144,7 @@ jobs:
           errors=0
           while :; do
             if ! now=$(snapshot); then
+              previous=""
               # An exhausted token budget is not an error: wait for its
               # reset (the rate_limit endpoint does not count against it).
               reset=$(gh api rate_limit \
