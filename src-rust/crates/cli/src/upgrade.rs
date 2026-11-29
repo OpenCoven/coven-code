@@ -12,6 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use reqwest::header::LOCATION;
 use reqwest::redirect::Policy;
 use sha2::{Digest, Sha256};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -426,10 +427,21 @@ fn verify_archive_checksum(path: &Path, name: &str, manifest: &str) -> Result<()
     if entries.next().is_some() {
         bail!("Release manifest contains duplicate checksums for {name}");
     }
-    let mut archive = std::fs::File::open(path)?;
+    let mut archive = BufReader::new(std::fs::File::open(path)?);
     let mut sha = Sha256::new();
-    std::io::copy(&mut archive, &mut sha)?;
-    let actual = format!("{:x}", sha.finalize());
+    loop {
+        let chunk = match archive.fill_buf() {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        sha.update(chunk);
+        let len = chunk.len();
+        archive.consume(len);
+    }
+    let actual = hex::encode(sha.finalize());
     if !actual.eq_ignore_ascii_case(expected) {
         bail!("Release checksum mismatch for {name}");
     }
