@@ -208,7 +208,7 @@ fn stream_stall_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(45)
 }
 
-fn accumulate_and_publish_anthropic_event(
+async fn accumulate_and_publish_anthropic_event(
     accumulator: &mut StreamAccumulator,
     event_tx: Option<&QueryEventSink>,
     event: AnthropicStreamEvent,
@@ -217,7 +217,7 @@ fn accumulate_and_publish_anthropic_event(
 ) -> bool {
     accumulator.on_event(&event);
     if let Some(tx) = event_tx {
-        let _ = tx.send(QueryEvent::Stream(event.clone()));
+        let _ = tx.emit(QueryEvent::Stream(event.clone())).await;
     }
 
     match event {
@@ -269,7 +269,7 @@ async fn consume_anthropic_stream(
                         event,
                         effective_model,
                         terminal_stream_error,
-                    );
+                    ).await;
                 }
 
                 return AnthropicStreamOutcome::Cancelled;
@@ -290,9 +290,14 @@ async fn consume_anthropic_stream(
                             event,
                             effective_model,
                             terminal_stream_error,
-                        ) {
+                        ).await {
                             return AnthropicStreamOutcome::Completed;
                         }
+                        // Time spent waiting for a slow consumer to take the
+                        // event is not a stalled stream.
+                        stall_deadline
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + stall_timeout);
                     }
                     None => return AnthropicStreamOutcome::PrematureEof,
                 }
@@ -301,7 +306,7 @@ async fn consume_anthropic_stream(
     }
 }
 
-fn accumulate_and_publish_provider_result(
+async fn accumulate_and_publish_provider_result(
     accumulator: &mut StreamAccumulator,
     event_tx: Option<&QueryEventSink>,
     event: Result<claurst_api::StreamEvent, claurst_api::ProviderError>,
@@ -314,7 +319,7 @@ fn accumulate_and_publish_provider_result(
             accumulator.on_provider_event(&event);
             if let Some(tx) = event_tx {
                 if let Some(event) = map_to_anthropic_event(&event) {
-                    let _ = tx.send(QueryEvent::Stream(event));
+                    let _ = tx.emit(QueryEvent::Stream(event)).await;
                 }
             }
             match event {
@@ -373,7 +378,7 @@ async fn consume_provider_stream(
                                 context.provider_id,
                                 context.model_id,
                                 context.terminal_stream_error,
-                            );
+                            ).await;
                         }
                         Some(None) | None => return ProviderStreamOutcome::Cancelled,
                     }
@@ -393,9 +398,14 @@ async fn consume_provider_stream(
                             context.provider_id,
                             context.model_id,
                             context.terminal_stream_error,
-                        ) {
+                        ).await {
                             return ProviderStreamOutcome::Completed;
                         }
+                        // Time spent waiting for a slow consumer to take the
+                        // event is not a stalled stream.
+                        stall_deadline
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + stall_timeout);
                     }
                     None => return ProviderStreamOutcome::PrematureEof,
                 }
@@ -564,6 +574,7 @@ pub struct QueryConfig {
     pub output_style: claurst_core::system_prompt::OutputStyle,
     pub output_style_prompt: Option<String>,
     pub working_directory: Option<String>,
+    pub cli_session: claurst_api::ClaudeCliSession,
     pub thinking_budget: Option<u32>,
     pub temperature: Option<f32>,
     /// Maximum cumulative character count of all tool results in the message
@@ -625,6 +636,7 @@ impl Default for QueryConfig {
             output_style: claurst_core::system_prompt::OutputStyle::Default,
             output_style_prompt: None,
             working_directory: None,
+            cli_session: Default::default(),
             thinking_budget: None,
             temperature: None,
             tool_result_budget: 50_000,
@@ -958,26 +970,30 @@ pub enum QueryEvent {
     DurableMessage { message: Message },
 }
 
-fn emit_durable_message(event_tx: Option<&QueryEventSink>, message: &Message) {
+async fn emit_durable_message(event_tx: Option<&QueryEventSink>, message: &Message) {
     if let Some(tx) = event_tx {
-        let _ = tx.send(QueryEvent::DurableMessage {
-            message: message.clone(),
-        });
+        let _ = tx
+            .emit(QueryEvent::DurableMessage {
+                message: message.clone(),
+            })
+            .await;
     }
 }
 
-fn emit_turn_complete(
+async fn emit_turn_complete(
     event_tx: Option<&QueryEventSink>,
     turn: u32,
     stop_reason: &str,
     usage: &UsageInfo,
 ) {
     if let Some(tx) = event_tx {
-        let _ = tx.send(QueryEvent::TurnComplete {
-            turn,
-            stop_reason: stop_reason.to_string(),
-            usage: Some(usage.clone()),
-        });
+        let _ = tx
+            .emit(QueryEvent::TurnComplete {
+                turn,
+                stop_reason: stop_reason.to_string(),
+                usage: Some(usage.clone()),
+            })
+            .await;
     }
 }
 
@@ -1036,7 +1052,7 @@ async fn finalize_terminal_assistant_message(
         }
     }
     let assistant_index = sync_finalized_assistant_message(messages, assistant_msg);
-    emit_durable_message(event_tx, assistant_msg);
+    emit_durable_message(event_tx, assistant_msg).await;
     assistant_index
 }
 
@@ -1115,7 +1131,7 @@ async fn finalize_terminal_assistant_with_unexecuted_tool_results(
         assistant_msg,
         reason,
     ) {
-        emit_durable_message(event_tx, &tool_result_message);
+        emit_durable_message(event_tx, &tool_result_message).await;
     }
 }
 
@@ -1832,6 +1848,8 @@ pub async fn run_query_loop_with_receipt(
     cancel_token: tokio_util::sync::CancellationToken,
     pending_messages: Option<&mut Vec<String>>,
 ) -> QueryRun {
+    // A backpressured consumer must not hold a cancelled turn (#572).
+    let event_tx = event_tx.map(|sink| sink.watching(cancel_token.clone()));
     let overload_observer = event_tx.clone();
     let mut retrievals = retrieval_journal::RetrievalJournal::default();
     let mut num_turns = 0;
@@ -1888,9 +1906,11 @@ async fn run_query_loop_inner(
     if let Err(error) = turn_ctx.goal_turn.capture(&turn_ctx.session_id) {
         warn!(%error, "Could not capture goal turn");
         if let Some(tx) = &event_tx {
-            let _ = tx.send(QueryEvent::Status(format!(
-                "Goal error: could not capture turn: {error}"
-            )));
+            let _ = tx
+                .emit(QueryEvent::Status(format!(
+                    "Goal error: could not capture turn: {error}"
+                )))
+                .await;
         }
         return QueryOutcome::Error(ClaudeError::Api(format!("Goal authority failed: {error}")));
     }
@@ -1915,6 +1935,25 @@ async fn run_query_loop_inner(
     // Active model — may switch to fallback on overloaded errors.
     // Agent model override takes priority over the session model when set.
     let mut effective_model = selected_model_for_query(config);
+
+    let familiar_account = match config
+        .agent_name
+        .as_deref()
+        .map(claurst_core::accounts::FamiliarAccount::load)
+        .transpose()
+    {
+        Ok(binding) => binding.flatten(),
+        Err(error) => {
+            return QueryOutcome::Error(ClaudeError::Config(format!(
+                "Cannot read familiar account selection: {error}"
+            )))
+        }
+    };
+    if familiar_account.is_some() && config.provider_registry.is_none() {
+        return QueryOutcome::Error(ClaudeError::Config(
+            "Named familiar accounts require provider dispatch.".into(),
+        ));
+    }
 
     let mut used_fallback = false;
     // How many automatic retries remain when a stream stalls (no data for 45s).
@@ -2060,10 +2099,12 @@ async fn run_query_loop_inner(
         if turn >= budget.max_turns.get() {
             info!(turns = turn, "Model-round budget exhausted");
             if let Some(tx) = &event_tx {
-                let _ = tx.send(QueryEvent::Status(format!(
-                    "Model-round budget exhausted ({turn}/{}); work is unfinished.",
-                    budget.max_turns
-                )));
+                let _ = tx
+                    .emit(QueryEvent::Status(format!(
+                        "Model-round budget exhausted ({turn}/{}); work is unfinished.",
+                        budget.max_turns
+                    )))
+                    .await;
             }
             return QueryOutcome::TurnBudgetExhausted {
                 budget,
@@ -2112,10 +2153,12 @@ async fn run_query_loop_inner(
                     truncated
                 );
                 if let Some(ref tx) = event_tx {
-                    let _ = tx.send(QueryEvent::Status(format!(
-                        "[{} older tool result(s) truncated to save context]",
-                        truncated
-                    )));
+                    let _ = tx
+                        .emit(QueryEvent::Status(format!(
+                            "[{} older tool result(s) truncated to save context]",
+                            truncated
+                        )))
+                        .await;
                 }
             }
         }
@@ -2245,7 +2288,22 @@ async fn run_query_loop_inner(
         //   3. Model registry lookup (e.g. "gemini-3-flash-preview" → google)
         //   4. Default to "anthropic"
         if let Some(ref registry) = config.provider_registry {
-            let (provider_id_str, model_id_str) = if let Some(p) = tool_ctx
+            let bound_model = familiar_account.as_ref().and_then(|account| {
+                if let Some((provider, model)) = effective_model.split_once('/') {
+                    return Some((
+                        claurst_api::registry::canonical_provider_id(provider).to_owned(),
+                        model.to_owned(),
+                    ));
+                }
+                config
+                    .model_registry
+                    .as_ref()
+                    .and_then(|models| models.get(&account.provider, &effective_model))
+                    .map(|_| (account.provider.clone(), effective_model.clone()))
+            });
+            let (provider_id_str, model_id_str) = if let Some(selected) = bound_model {
+                selected
+            } else if let Some(p) = tool_ctx
                 .config
                 .provider
                 .as_deref()
@@ -2367,7 +2425,9 @@ async fn run_query_loop_inner(
             // Dispatch through the provider path for non-Anthropic providers,
             // AND for Anthropic when the pre-built client has no API key
             // (user started without ANTHROPIC_API_KEY but added one via /connect).
-            let use_provider_dispatch = provider_id_str != "anthropic" || client.api_key_is_empty();
+            let use_provider_dispatch = familiar_account.is_some()
+                || provider_id_str != "anthropic"
+                || client.api_key_is_empty();
 
             if use_provider_dispatch {
                 let pid = claurst_core::provider_id::ProviderId::new(&provider_id_str);
@@ -2376,36 +2436,56 @@ async fn run_query_loop_inner(
                 // that keys added at runtime via /connect are picked up
                 // immediately — even when the provider was pre-registered at
                 // startup with a stale or missing key.
-                let runtime_provider = claurst_api::registry::runtime_provider_for_with_delegation(
-                    &provider_id_str,
-                    !claurst_tools::workspace_scope::active(),
-                );
-
-                let registry_provider = if runtime_provider.is_some() {
-                    // Fresh auth_store key available — use it instead of the
-                    // (possibly stale) registry entry.
-                    None
+                let provider = if let Some(account) = &familiar_account {
+                    if claurst_api::registry::canonical_provider_id(&provider_id_str)
+                        != account.provider
+                    {
+                        return QueryOutcome::Error(ClaudeError::Config(format!(
+                            "This familiar uses {}/{}. Choose a compatible model with /model or change its binding with /familiar account.",
+                            account.provider, account.id
+                        )));
+                    }
+                    match claurst_api::registry::provider_for_familiar_account(account, !claurst_tools::workspace_scope::active()).await {
+                        Some(provider) => Some(provider),
+                        None => return QueryOutcome::Error(ClaudeError::Config(format!(
+                            "Familiar account {}/{} is unavailable. Check the selected account’s sign-in or delegation policy. Run /account list --viable and select a replacement with /familiar account.",
+                            account.provider, account.id
+                        ))),
+                    }
                 } else {
-                    registry.get(&pid).cloned()
-                };
+                    let runtime_provider =
+                        claurst_api::registry::runtime_provider_for_with_delegation(
+                            &provider_id_str,
+                            !claurst_tools::workspace_scope::active(),
+                        );
 
-                let mut provider = runtime_provider.or(registry_provider);
+                    let registry_provider = if runtime_provider.is_some() {
+                        // Fresh auth_store key available — use it instead of the
+                        // (possibly stale) registry entry.
+                        None
+                    } else {
+                        registry.get(&pid).cloned()
+                    };
 
-                // Rebuild providers using the unified base resolver so overrides
-                // from settings/env/defaults are applied consistently.
-                if claurst_api::registry::resolve_provider_api_base(
-                    &tool_ctx.config,
-                    &provider_id_str,
-                )
-                .is_some()
-                {
-                    if let Some(overridden) = claurst_api::registry::provider_from_config(
+                    let mut provider = runtime_provider.or(registry_provider);
+
+                    // Rebuild providers using the unified base resolver so overrides
+                    // from settings/env/defaults are applied consistently.
+                    if claurst_api::registry::resolve_provider_api_base(
                         &tool_ctx.config,
                         &provider_id_str,
-                    ) {
-                        provider = Some(overridden);
+                    )
+                    .is_some()
+                    {
+                        if let Some(overridden) = claurst_api::registry::provider_from_config(
+                            &tool_ctx.config,
+                            &provider_id_str,
+                        ) {
+                            provider = Some(overridden);
+                        }
                     }
-                }
+                    provider
+                };
                 if let Some(provider) = provider {
                     debug!(provider = %provider_id_str, model = %model_id_str, "Dispatching to non-Anthropic provider");
 
@@ -2414,7 +2494,7 @@ async fn run_query_loop_inner(
                         use claurst_core::sample_spinner_verb;
                         let seed = provider_id_str.len() ^ model_id_str.len();
                         let verb = sample_spinner_verb(seed);
-                        let _ = tx.send(QueryEvent::Status(format!("✳ {}…", verb)));
+                        let _ = tx.emit(QueryEvent::Status(format!("✳ {}…", verb))).await;
                     }
 
                     // Build ProviderRequest from the already-assembled request data.
@@ -2496,6 +2576,8 @@ async fn run_query_loop_inner(
                             config.effort_level,
                             effective_thinking_budget,
                         ),
+                        working_dir: Some(tool_ctx.working_dir.clone()),
+                        cli_session: config.cli_session.clone(),
                         permission_mode: Some(tool_ctx.config.permission_mode.clone()),
                     };
 
@@ -2550,7 +2632,11 @@ async fn run_query_loop_inner(
                                 claude_error,
                                 &provider_id_str,
                                 &model_id_str,
-                                active_account_notice(&provider_id_str).as_deref(),
+                                familiar_account
+                                    .as_ref()
+                                    .map(|a| a.id.clone())
+                                    .or_else(|| active_account_notice(&provider_id_str))
+                                    .as_deref(),
                             ));
                         }
                     };
@@ -2655,10 +2741,12 @@ async fn run_query_loop_inner(
                             let spent = cost_tracker.total_cost_usd();
                             if spent >= limit {
                                 if let Some(ref tx) = event_tx {
-                                    let _ = tx.send(QueryEvent::Status(format!(
+                                    let _ = tx
+                                        .emit(QueryEvent::Status(format!(
                                         "Budget limit ${:.4} exceeded (spent ${:.4}) — stopping.",
                                         limit, spent
-                                    )));
+                                    )))
+                                        .await;
                                 }
                                 return QueryOutcome::BudgetExceeded {
                                     cost_usd: spent,
@@ -2673,7 +2761,7 @@ async fn run_query_loop_inner(
                             return QueryOutcome::Error(ClaudeError::Api("Completed goal permits only a final response; tool calls were not executed".into()));
                         }
                         if stop_str == "end_turn" || stop_str == "stop_sequence" {
-                            emit_turn_complete(event_tx.as_ref(), turn, &stop_str, &usage);
+                            emit_turn_complete(event_tx.as_ref(), turn, &stop_str, &usage).await;
                             return QueryOutcome::EndTurn {
                                 message: assistant_msg,
                                 usage,
@@ -2693,7 +2781,15 @@ async fn run_query_loop_inner(
                     // Stalled attempts may have been visible and billable even
                     // though they never reached a protocol terminal event.
                     // Preserve them before issuing a fresh request.
-                    if provider_stream_stalled && retries_left > 0 {
+                    if provider_stream_stalled
+                        && claurst_api::registry::canonical_provider_id(&provider_id_str)
+                            == claurst_core::provider_id::ProviderId::CODEX
+                    {
+                        terminal_stream_error = Some(ClaudeError::Api(format!(
+                            "Codex stream stalled after {} seconds of silence. The server accepted the request. Review any partial output before sending another turn.",
+                            provider_stall_timeout.as_secs()
+                        )));
+                    } else if provider_stream_stalled && retries_left > 0 {
                         finalize_stalled_attempt_before_retry(
                             messages,
                             &mut assistant_msg,
@@ -2707,14 +2803,15 @@ async fn run_query_loop_inner(
                         retries_left -= 1;
                         warn!(provider = %provider_id_str, model = %model_id_str, retries_left, "Provider stream stalled — retrying");
                         if let Some(ref tx) = event_tx {
-                            let _ = tx.send(QueryEvent::Status(format!(
-                                "No response for 45s — retrying ({} left)…",
-                                retries_left + 1
-                            )));
+                            let _ = tx
+                                .emit(QueryEvent::Status(format!(
+                                    "No response for 45s — retrying ({} left)…",
+                                    retries_left + 1
+                                )))
+                                .await;
                         }
                         continue;
-                    }
-                    if provider_stream_stalled {
+                    } else if provider_stream_stalled {
                         terminal_stream_error = Some(ClaudeError::Api(format!(
                             "Provider '{}' stream stalled after all retry attempts",
                             provider_id_str
@@ -2754,6 +2851,12 @@ async fn run_query_loop_inner(
                         return QueryOutcome::Error(error);
                     }
 
+                    if let Some(account) = &familiar_account {
+                        if let Err(error) = account.record_success() {
+                            warn!(%error, "Could not record successful familiar request");
+                        }
+                    }
+
                     // Apply terminal guards before any tool execution. Provider
                     // responses use the same finalization path as Anthropic so
                     // durable history is complete before reporting a terminal
@@ -2762,10 +2865,12 @@ async fn run_query_loop_inner(
                         let spent = cost_tracker.total_cost_usd();
                         if spent >= limit {
                             if let Some(ref tx) = event_tx {
-                                let _ = tx.send(QueryEvent::Status(format!(
-                                    "Budget limit ${:.4} exceeded (spent ${:.4}) — stopping.",
-                                    limit, spent
-                                )));
+                                let _ = tx
+                                    .emit(QueryEvent::Status(format!(
+                                        "Budget limit ${:.4} exceeded (spent ${:.4}) — stopping.",
+                                        limit, spent
+                                    )))
+                                    .await;
                             }
                             finalize_terminal_assistant_with_unexecuted_tool_results(
                                 messages,
@@ -2812,9 +2917,11 @@ async fn run_query_loop_inner(
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             if let Some(ref tx) = event_tx {
-                                let _ = tx.send(QueryEvent::Status(
-                                    "PostModelTurn hook vetoed continuation.".to_string(),
-                                ));
+                                let _ = tx
+                                    .emit(QueryEvent::Status(
+                                        "PostModelTurn hook vetoed continuation.".to_string(),
+                                    ))
+                                    .await;
                             }
                             finalize_terminal_assistant_with_unexecuted_tool_results(
                                 messages,
@@ -2898,7 +3005,7 @@ async fn run_query_loop_inner(
                     // block presence is authoritative here, but execution must still
                     // enforce PreToolUse/plugin policy and emit post-hook events.
                     if !tool_use_blocks.is_empty() {
-                        emit_durable_message(event_tx.as_ref(), &assistant_msg);
+                        emit_durable_message(event_tx.as_ref(), &assistant_msg).await;
                         let tool_results = execute_tool_blocks_with_hooks(
                             tool_use_blocks,
                             tools,
@@ -2915,7 +3022,7 @@ async fn run_query_loop_inner(
                             snapshot_patch: None,
                         };
                         messages.push(tool_result_message.clone());
-                        emit_durable_message(event_tx.as_ref(), &tool_result_message);
+                        emit_durable_message(event_tx.as_ref(), &tool_result_message).await;
                         if cancel_token.is_cancelled() {
                             return QueryOutcome::Cancelled;
                         }
@@ -2950,14 +3057,16 @@ async fn run_query_loop_inner(
                             "end_turn with announced-but-unexecuted work — injecting continuation nudge"
                         );
                         if let Some(ref tx) = event_tx {
-                            let _ = tx.send(QueryEvent::Status(format!(
-                                "Model announced work but ended the turn — nudging it to \
+                            let _ = tx
+                                .emit(QueryEvent::Status(format!(
+                                    "Model announced work but ended the turn — nudging it to \
                                  continue (attempt {}/{})",
-                                stall_recovery_count, STALL_RECOVERY_LIMIT
-                            )));
+                                    stall_recovery_count, STALL_RECOVERY_LIMIT
+                                )))
+                                .await;
                         }
                         if sampled_attempt_has_material(&assistant_msg) {
-                            emit_durable_message(event_tx.as_ref(), &assistant_msg);
+                            emit_durable_message(event_tx.as_ref(), &assistant_msg).await;
                         } else {
                             messages.retain(|message| message.uuid != assistant_msg.uuid);
                         }
@@ -2978,14 +3087,16 @@ async fn run_query_loop_inner(
                             stop_str
                         );
                         if let Some(ref tx) = event_tx {
-                            let _ = tx.send(QueryEvent::Stream(
-                                AnthropicStreamEvent::ContentBlockDelta {
-                                    index: 0,
-                                    delta: claurst_api::streaming::ContentDelta::TextDelta {
-                                        text: placeholder.clone(),
+                            let _ = tx
+                                .emit(QueryEvent::Stream(
+                                    AnthropicStreamEvent::ContentBlockDelta {
+                                        index: 0,
+                                        delta: claurst_api::streaming::ContentDelta::TextDelta {
+                                            text: placeholder.clone(),
+                                        },
                                     },
-                                },
-                            ));
+                                ))
+                                .await;
                         }
                         if let claurst_core::types::MessageContent::Blocks(ref mut blocks) =
                             assistant_msg.content
@@ -3010,7 +3121,7 @@ async fn run_query_loop_inner(
                     .await;
 
                     if !(stalled_announcement && stall_recovery_count >= STALL_RECOVERY_LIMIT) {
-                        emit_turn_complete(event_tx.as_ref(), turn, &stop_str, &usage);
+                        emit_turn_complete(event_tx.as_ref(), turn, &stop_str, &usage).await;
                     }
                     if stalled_announcement && stall_recovery_count >= STALL_RECOVERY_LIMIT {
                         return QueryOutcome::Error(ClaudeError::Api(format!(
@@ -3093,10 +3204,12 @@ async fn run_query_loop_inner(
                             "Primary model unavailable — switching to fallback"
                         );
                         if let Some(ref tx) = event_tx {
-                            let _ = tx.send(QueryEvent::Status(format!(
-                                "Model unavailable — switching to fallback ({})",
-                                fb
-                            )));
+                            let _ = tx
+                                .emit(QueryEvent::Status(format!(
+                                    "Model unavailable — switching to fallback ({})",
+                                    fb
+                                )))
+                                .await;
                         }
                         effective_model = fb.clone();
                         used_fallback = true;
@@ -3208,10 +3321,12 @@ async fn run_query_loop_inner(
                 let spent = cost_tracker.total_cost_usd();
                 if spent >= limit {
                     if let Some(ref tx) = event_tx {
-                        let _ = tx.send(QueryEvent::Status(format!(
-                            "Budget limit ${:.4} exceeded (spent ${:.4}) — stopping.",
-                            limit, spent
-                        )));
+                        let _ = tx
+                            .emit(QueryEvent::Status(format!(
+                                "Budget limit ${:.4} exceeded (spent ${:.4}) — stopping.",
+                                limit, spent
+                            )))
+                            .await;
                     }
                     return QueryOutcome::BudgetExceeded {
                         cost_usd: spent,
@@ -3229,7 +3344,7 @@ async fn run_query_loop_inner(
                 ));
             }
             if stop_str == "end_turn" || stop_str == "stop_sequence" {
-                emit_turn_complete(event_tx.as_ref(), turn, stop_str, &usage);
+                emit_turn_complete(event_tx.as_ref(), turn, stop_str, &usage).await;
                 return QueryOutcome::EndTurn {
                     message: assistant_msg,
                     usage,
@@ -3260,10 +3375,12 @@ async fn run_query_loop_inner(
             retries_left -= 1;
             warn!(model = %effective_model, retries_left, "Stream stalled — retrying request");
             if let Some(ref tx) = event_tx {
-                let _ = tx.send(QueryEvent::Status(format!(
-                    "No response for 45s — retrying ({} left)…",
-                    retries_left + 1
-                )));
+                let _ = tx
+                    .emit(QueryEvent::Status(format!(
+                        "No response for 45s — retrying ({} left)…",
+                        retries_left + 1
+                    )))
+                    .await;
             }
             continue;
         }
@@ -3317,10 +3434,12 @@ async fn run_query_loop_inner(
             let spent = cost_tracker.total_cost_usd();
             if spent >= limit {
                 if let Some(ref tx) = event_tx {
-                    let _ = tx.send(QueryEvent::Status(format!(
-                        "Budget limit ${:.4} exceeded (spent ${:.4}) — stopping.",
-                        limit, spent
-                    )));
+                    let _ = tx
+                        .emit(QueryEvent::Status(format!(
+                            "Budget limit ${:.4} exceeded (spent ${:.4}) — stopping.",
+                            limit, spent
+                        )))
+                        .await;
                 }
                 finalize_terminal_assistant_with_unexecuted_tool_results(
                     messages,
@@ -3365,9 +3484,11 @@ async fn run_query_loop_inner(
                         .collect::<Vec<_>>()
                         .join("\n");
                     if let Some(ref tx) = event_tx {
-                        let _ = tx.send(QueryEvent::Status(
-                            "PostModelTurn hook vetoed continuation.".to_string(),
-                        ));
+                        let _ = tx
+                            .emit(QueryEvent::Status(
+                                "PostModelTurn hook vetoed continuation.".to_string(),
+                            ))
+                            .await;
                     }
                     finalize_terminal_assistant_with_unexecuted_tool_results(
                         messages,
@@ -3403,10 +3524,12 @@ async fn run_query_loop_inner(
                 if let Some(ref tx) = event_tx {
                     let window = compact::context_window_for_model(&config.model);
                     let pct_used = usage.input_tokens as f64 / window as f64;
-                    let _ = tx.send(QueryEvent::TokenWarning {
-                        state: warning_state,
-                        pct_used,
-                    });
+                    let _ = tx
+                        .emit(QueryEvent::TokenWarning {
+                            state: warning_state,
+                            pct_used,
+                        })
+                        .await;
                 }
             }
         }
@@ -3430,9 +3553,11 @@ async fn run_query_loop_inner(
             let context_limit = compact::context_window_for_model(&config.model);
             if compact::should_context_collapse(usage.input_tokens, context_limit) {
                 if let Some(ref tx) = event_tx {
-                    let _ = tx.send(QueryEvent::Status(
-                        "Compacting context... (emergency collapse)".to_string(),
-                    ));
+                    let _ = tx
+                        .emit(QueryEvent::Status(
+                            "Compacting context... (emergency collapse)".to_string(),
+                        ))
+                        .await;
                 }
                 let original_messages = std::mem::take(messages);
                 let collapse_result = {
@@ -3490,9 +3615,13 @@ async fn run_query_loop_inner(
                         return QueryOutcome::Error(e);
                     }
                 }
-            } else if compact::should_compact(usage.input_tokens, context_limit) {
+            } else if compact::should_compact(usage.input_tokens, context_limit)
+                && compact::reactive_head_len(messages) > 0
+            {
                 if let Some(ref tx) = event_tx {
-                    let _ = tx.send(QueryEvent::Status("Compacting context...".to_string()));
+                    let _ = tx
+                        .emit(QueryEvent::Status("Compacting context...".to_string()))
+                        .await;
                 }
                 let original_messages = std::mem::take(messages);
                 match compact::reactive_compact(
@@ -3552,8 +3681,6 @@ async fn run_query_loop_inner(
             }
         } else if stop == "end_turn" || stop == "tool_use" {
             // Proactive auto-compact (original path, used when reactive compact is off).
-            let compaction_required =
-                compact::should_auto_compact(usage.input_tokens, &config.model, &compact_state);
             let original_messages = messages.clone();
             let compaction_result = {
                 let compaction = compact::auto_compact_if_needed(
@@ -3583,16 +3710,18 @@ async fn run_query_loop_inner(
                     .await;
                     return QueryOutcome::Cancelled;
                 }
-                Some(Some(new_messages)) => {
+                Some(compact::AutoCompactOutcome::Compacted(new_messages)) => {
                     require_goal_work!(assistant_msg);
                     *messages = new_messages;
                     if let Some(ref tx) = event_tx {
-                        let _ = tx.send(QueryEvent::Status(
-                            "Context compacted to stay within limits.".to_string(),
-                        ));
+                        let _ = tx
+                            .emit(QueryEvent::Status(
+                                "Context compacted to stay within limits.".to_string(),
+                            ))
+                            .await;
                     }
                 }
-                Some(None) if compaction_required => {
+                Some(compact::AutoCompactOutcome::Failed) => {
                     *messages = original_messages;
                     require_goal_work!(assistant_msg);
                     finalize_terminal_assistant_with_unexecuted_tool_results(
@@ -3608,7 +3737,13 @@ async fn run_query_loop_inner(
                         "Auto-compaction failed after a completed response".to_string(),
                     ));
                 }
-                Some(None) => {}
+                // Over the threshold with too few messages to summarise
+                // (#571): nothing changed, so nothing is reported and the
+                // turn goes on exactly as below the threshold.
+                Some(
+                    compact::AutoCompactOutcome::NotNeeded
+                    | compact::AutoCompactOutcome::NothingToCompact,
+                ) => {}
             }
         }
 
@@ -3661,18 +3796,20 @@ async fn run_query_loop_inner(
                         "end_turn with announced-but-unexecuted work — injecting continuation nudge"
                     );
                     if let Some(ref tx) = event_tx {
-                        let _ = tx.send(QueryEvent::Status(format!(
-                            "Model announced work but ended the turn — nudging it to continue \
+                        let _ = tx
+                            .emit(QueryEvent::Status(format!(
+                                "Model announced work but ended the turn — nudging it to continue \
                              (attempt {}/{})",
-                            stall_recovery_count, STALL_RECOVERY_LIMIT
-                        )));
+                                stall_recovery_count, STALL_RECOVERY_LIMIT
+                            )))
+                            .await;
                     }
                     // The stalled assistant message is already in the history,
                     // so the nudge reads in context. Stop hooks are not fired:
                     // the turn is not over.
                     sync_finalized_assistant_message(messages, &assistant_msg);
                     if sampled_attempt_has_material(&assistant_msg) {
-                        emit_durable_message(event_tx.as_ref(), &assistant_msg);
+                        emit_durable_message(event_tx.as_ref(), &assistant_msg).await;
                     } else {
                         messages.retain(|message| message.uuid != assistant_msg.uuid);
                     }
@@ -3847,7 +3984,7 @@ async fn run_query_loop_inner(
                 if !stall_recovery_exhausted
                     && should_emit_turn_complete(stop, max_tokens_recovery_count, false)
                 {
-                    emit_turn_complete(event_tx.as_ref(), turn, stop, &usage);
+                    emit_turn_complete(event_tx.as_ref(), turn, stop, &usage).await;
                 }
 
                 if stall_recovery_exhausted {
@@ -3874,17 +4011,19 @@ async fn run_query_loop_inner(
                         MAX_TOKENS_RECOVERY_LIMIT,
                     );
                     if let Some(ref tx) = event_tx {
-                        let _ = tx.send(QueryEvent::Status(format!(
-                            "Output token limit hit — continuing (attempt {}/{})",
-                            max_tokens_recovery_count, MAX_TOKENS_RECOVERY_LIMIT
-                        )));
+                        let _ = tx
+                            .emit(QueryEvent::Status(format!(
+                                "Output token limit hit — continuing (attempt {}/{})",
+                                max_tokens_recovery_count, MAX_TOKENS_RECOVERY_LIMIT
+                            )))
+                            .await;
                     }
                     // Preserve sampled material for the continuation without
                     // manufacturing an empty durable assistant for a retry.
                     if sampled_attempt_has_material(&assistant_msg) {
                         let assistant_index =
                             sync_finalized_assistant_message(messages, &assistant_msg);
-                        emit_durable_message(event_tx.as_ref(), &assistant_msg);
+                        emit_durable_message(event_tx.as_ref(), &assistant_msg).await;
                         if let Some(tool_result_message) =
                             insert_unexecuted_tool_result_after_assistant(
                                 messages,
@@ -3893,7 +4032,7 @@ async fn run_query_loop_inner(
                                 "maximum output tokens were reached",
                             )
                         {
-                            emit_durable_message(event_tx.as_ref(), &tool_result_message);
+                            emit_durable_message(event_tx.as_ref(), &tool_result_message).await;
                         }
                     } else {
                         messages.retain(|message| message.uuid != assistant_msg.uuid);
@@ -3916,7 +4055,7 @@ async fn run_query_loop_inner(
                 )
                 .await;
                 if should_emit_turn_complete(stop, max_tokens_recovery_count, false) {
-                    emit_turn_complete(event_tx.as_ref(), turn, stop, &usage);
+                    emit_turn_complete(event_tx.as_ref(), turn, stop, &usage).await;
                 }
                 return QueryOutcome::MaxTokens {
                     partial_message: assistant_msg,
@@ -3959,7 +4098,7 @@ async fn run_query_loop_inner(
                     })
                     .collect();
                 sync_finalized_assistant_message(messages, &assistant_msg);
-                emit_durable_message(event_tx.as_ref(), &assistant_msg);
+                emit_durable_message(event_tx.as_ref(), &assistant_msg).await;
                 let result_blocks = execute_tool_blocks_with_hooks(
                     tool_invocations,
                     tools,
@@ -3972,7 +4111,7 @@ async fn run_query_loop_inner(
                 // Append tool results as a user message
                 let tool_result_message = Message::user_blocks(result_blocks);
                 messages.push(tool_result_message.clone());
-                emit_durable_message(event_tx.as_ref(), &tool_result_message);
+                emit_durable_message(event_tx.as_ref(), &tool_result_message).await;
                 if cancel_token.is_cancelled() {
                     return QueryOutcome::Cancelled;
                 }
@@ -3999,7 +4138,7 @@ async fn run_query_loop_inner(
                 )
                 .await;
                 if should_emit_turn_complete(stop, max_tokens_recovery_count, false) {
-                    emit_turn_complete(event_tx.as_ref(), turn, stop, &usage);
+                    emit_turn_complete(event_tx.as_ref(), turn, stop, &usage).await;
                 }
                 return QueryOutcome::EndTurn {
                     message: assistant_msg,
@@ -4017,7 +4156,7 @@ async fn run_query_loop_inner(
                 )
                 .await;
                 if should_emit_turn_complete(stop, max_tokens_recovery_count, false) {
-                    emit_turn_complete(event_tx.as_ref(), turn, stop, &usage);
+                    emit_turn_complete(event_tx.as_ref(), turn, stop, &usage).await;
                 }
                 return QueryOutcome::Error(ClaudeError::Api(
                     "Provider content filter blocked the response".to_string(),
@@ -4042,7 +4181,7 @@ async fn run_query_loop_inner(
                 )
                 .await;
                 if should_emit_turn_complete(stop, max_tokens_recovery_count, false) {
-                    emit_turn_complete(event_tx.as_ref(), turn, stop, &usage);
+                    emit_turn_complete(event_tx.as_ref(), turn, stop, &usage).await;
                 }
                 return QueryOutcome::Error(ClaudeError::Api(format!(
                     "Provider returned unsupported stop reason '{other}'"
@@ -4097,11 +4236,13 @@ async fn execute_tool_blocks_with_hooks(
             continue;
         }
         if let Some(tx) = event_tx {
-            let _ = tx.send(QueryEvent::ToolStart {
-                tool_name: name.clone(),
-                tool_id: id.clone(),
-                input_json: input.to_string(),
-            });
+            let _ = tx
+                .emit(QueryEvent::ToolStart {
+                    tool_name: name.clone(),
+                    tool_id: id.clone(),
+                    input_json: input.to_string(),
+                })
+                .await;
         }
 
         let hook_ctx = claurst_core::hooks::HookContext {
@@ -4148,10 +4289,12 @@ async fn execute_tool_blocks_with_hooks(
         // A refused tool is over now: its row must not read as running while
         // the hooks of the tools after it run.
         if let (Some(result), Some(tx)) = (&blocked_result, event_tx) {
-            let _ = tx.send(QueryEvent::ToolFinished {
-                tool_id: id.clone(),
-                is_error: result.is_error,
-            });
+            let _ = tx
+                .emit(QueryEvent::ToolFinished {
+                    tool_id: id.clone(),
+                    is_error: result.is_error,
+                })
+                .await;
         }
 
         prepared.push(PreparedTool {
@@ -4188,9 +4331,9 @@ async fn execute_tool_blocks_with_hooks(
                         && tool.permission_level() == claurst_tools::PermissionLevel::Write
                 });
                 futures::future::Either::Right(claurst_tools::with_tool_call(call_id, async move {
-                    let report = |event| {
+                    let report = |event| async move {
                         if let Some(tx) = event_tx {
-                            let _ = tx.send(event);
+                            let _ = tx.emit(event).await;
                         }
                     };
                     let execute = async {
@@ -4200,7 +4343,8 @@ async fn execute_tool_blocks_with_hooks(
                                 Err(_) => {
                                     report(QueryEvent::ToolQueued {
                                         tool_id: tool_id.clone(),
-                                    });
+                                    })
+                                    .await;
                                     writer_turn.lock().await
                                 }
                             })
@@ -4209,7 +4353,8 @@ async fn execute_tool_blocks_with_hooks(
                         };
                         report(QueryEvent::ToolRunning {
                             tool_id: tool_id.clone(),
-                        });
+                        })
+                        .await;
                         execute_tool(&name, &input, tools, tool_ctx).await
                     };
                     // Cancel each unfinished call rather than dropping the
@@ -4260,7 +4405,8 @@ async fn execute_tool_blocks_with_hooks(
                     report(QueryEvent::ToolFinished {
                         tool_id,
                         is_error: result.is_error,
-                    });
+                    })
+                    .await;
                     (result, retrieval_content)
                 }))
             }
@@ -4309,12 +4455,14 @@ async fn execute_tool_blocks_with_hooks(
         }
 
         if let Some(tx) = event_tx {
-            let _ = tx.send(QueryEvent::ToolEnd {
-                tool_name: p.name.clone(),
-                tool_id: p.id.clone(),
-                result: result.content.clone(),
-                is_error: result.is_error,
-            });
+            let _ = tx
+                .emit(QueryEvent::ToolEnd {
+                    tool_name: p.name.clone(),
+                    tool_id: p.id.clone(),
+                    result: result.content.clone(),
+                    is_error: result.is_error,
+                })
+                .await;
         }
 
         result_blocks.push(ContentBlock::ToolResult {
@@ -5035,6 +5183,159 @@ mod tests {
         (outcome, events, messages, cost_tracker)
     }
 
+    /// #408 D2: a backpressured sink bounds the producer. While the consumer
+    /// takes nothing, the query loop stops pulling from the provider once
+    /// the sink is full, so what is held for the consumer stays bounded; a
+    /// slow consumer then receives every event, in order.
+    #[tokio::test]
+    async fn backpressured_sink_pauses_a_flooding_turn_and_delivers_every_event_in_order() {
+        const CAPACITY: usize = 8;
+        const DELTAS: usize = 2_000;
+        // The provider's own feed channel holds 32 events; allow a few more
+        // in hand between the feed, the loop and the sink.
+        const IN_FLIGHT_LIMIT: usize = CAPACITY + 32 + 8;
+        const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+        let (provider, feed) = ScriptedProvider::channel_after(vec![
+            StreamEvent::MessageStart {
+                id: "flood".to_string(),
+                model: "scripted".to_string(),
+                usage: UsageInfo::default(),
+            },
+            StreamEvent::ContentBlockStart {
+                index: 0,
+                content_block: ContentBlock::Text {
+                    text: String::new(),
+                },
+            },
+        ]);
+        let pushed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let feeder_pushed = pushed.clone();
+        let feeder = tokio::spawn(async move {
+            for n in 0..DELTAS {
+                let delta = StreamEvent::TextDelta {
+                    index: 0,
+                    text: format!("{n},"),
+                };
+                if feed.send(Ok(delta)).await.is_err() {
+                    return;
+                }
+                feeder_pushed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            for event in [
+                StreamEvent::ContentBlockStop { index: 0 },
+                StreamEvent::MessageDelta {
+                    stop_reason: Some(ProviderStopReason::EndTurn),
+                    usage: Some(UsageInfo::default()),
+                },
+                StreamEvent::MessageStop,
+            ] {
+                if feed.send(Ok(event)).await.is_err() {
+                    return;
+                }
+            }
+        });
+
+        let (turn_tx, mut turn_rx) = mpsc::channel(CAPACITY);
+        let query = tokio::spawn(async move {
+            let temp = tempfile::tempdir().unwrap();
+            let mut registry = claurst_api::ProviderRegistry::new();
+            registry.register(Arc::new(provider));
+            let mut config = make_config(None, None);
+            config.model = "scripted".to_string();
+            config.provider_registry = Some(Arc::new(registry));
+            let cost_tracker = claurst_core::cost::CostTracker::new();
+            let tool_ctx = ToolContext {
+                working_dir: temp.path().to_path_buf(),
+                permission_mode: PermissionMode::BypassPermissions,
+                permission_handler: Arc::new(AutoPermissionHandler {
+                    mode: PermissionMode::BypassPermissions,
+                }),
+                cost_tracker: cost_tracker.clone(),
+                session_id: "provider-flood".to_string(),
+                goal_turn: Default::default(),
+                file_history: Default::default(),
+                current_turn: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                non_interactive: true,
+                mcp_manager: None,
+                config: Config {
+                    provider: Some(SCRIPTED_PROVIDER_ID.to_string()),
+                    permission_mode: PermissionMode::BypassPermissions,
+                    ..Config::default()
+                },
+                managed_agent_config: None,
+                completion_notifier: None,
+                pending_permissions: None,
+                permission_manager: None,
+                user_question_tx: None,
+            };
+            let client = claurst_api::AnthropicClient::new(claurst_api::client::ClientConfig {
+                api_key: "unused-test-key".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let mut messages = vec![Message::user("flood the producer")];
+            // A short stall timeout: the consumer below holds the producer
+            // far longer, and that wait must not read as a stalled stream.
+            TEST_STREAM_STALL_TIMEOUT
+                .scope(
+                    STALL_TIMEOUT,
+                    run_query_loop_with_events(
+                        &client,
+                        &mut messages,
+                        &[],
+                        &tool_ctx,
+                        &config,
+                        cost_tracker,
+                        Some(QueryEventSink::from(turn_tx)),
+                        tokio_util::sync::CancellationToken::new(),
+                        None,
+                    ),
+                )
+                .await
+        });
+
+        // Stalled consumer: wait until the producer stops making progress,
+        // then hold it for several stall timeouts more.
+        tokio::time::sleep(STALL_TIMEOUT * 4).await;
+        let mut last = usize::MAX;
+        for _ in 0..200 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let now = pushed.load(std::sync::atomic::Ordering::SeqCst);
+            if now == last {
+                break;
+            }
+            last = now;
+        }
+        let stalled_at = pushed.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            stalled_at <= IN_FLIGHT_LIMIT,
+            "producer ran ahead of a stalled consumer: {stalled_at} of {DELTAS} deltas pulled"
+        );
+        assert!(!query.is_finished(), "the turn waits for the consumer");
+
+        // Slow consumer: every event arrives, in order, within the bound.
+        let mut texts = Vec::new();
+        while let Some(event) = turn_rx.recv().await {
+            if let QueryEvent::Stream(AnthropicStreamEvent::ContentBlockDelta {
+                delta: claurst_api::streaming::ContentDelta::TextDelta { text },
+                ..
+            }) = event
+            {
+                texts.push(text);
+            }
+            tokio::task::yield_now().await;
+        }
+        let expected: Vec<String> = (0..DELTAS).map(|n| format!("{n},")).collect();
+        assert_eq!(texts, expected);
+        feeder.await.unwrap();
+        let outcome = query.await.unwrap();
+        assert!(
+            matches!(&outcome, QueryOutcome::EndTurn { message, .. }
+                if message.get_all_text() == expected.concat()),
+            "{outcome:?}"
+        );
+    }
+
     async fn run_scripted_provider_until_partial_then_cancel(
         provider: ScriptedProvider,
         queued_events: Option<QueuedScriptedEvents>,
@@ -5514,6 +5815,109 @@ mod tests {
         (outcome, events, messages, cost_tracker)
     }
 
+    /// #572: an interactive turn whose consumer has stopped draining, with
+    /// its backpressured buffer full, still ends promptly once cancelled.
+    #[tokio::test]
+    async fn a_cancelled_turn_does_not_wait_on_a_stalled_backpressured_consumer() {
+        const HELD_SSE: &str = concat!(
+            "event: message_start\n",
+            "data: {\"message\":{\"id\":\"held\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"one\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"two\"}}\n\n",
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let api_base = serve_anthropic_partial_sse(HELD_SSE).await;
+        let client = claurst_api::AnthropicClient::new(claurst_api::client::ClientConfig {
+            api_key: "test-key".to_string(),
+            api_base,
+            max_retries: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let cost_tracker = claurst_core::cost::CostTracker::new();
+        let tool_ctx = ToolContext {
+            working_dir: temp.path().to_path_buf(),
+            permission_mode: PermissionMode::BypassPermissions,
+            permission_handler: Arc::new(AutoPermissionHandler {
+                mode: PermissionMode::BypassPermissions,
+            }),
+            cost_tracker: cost_tracker.clone(),
+            session_id: "stalled-consumer".to_string(),
+            goal_turn: Default::default(),
+            file_history: Default::default(),
+            current_turn: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            non_interactive: true,
+            mcp_manager: None,
+            config: Config::default(),
+            managed_agent_config: None,
+            completion_notifier: None,
+            pending_permissions: None,
+            permission_manager: None,
+            user_question_tx: None,
+        };
+        let mut messages = vec![Message::user("test a stalled consumer")];
+        // One slot, and the receiver is never read: the consumer is stalled.
+        let (event_tx, mut stalled_consumer) = mpsc::channel(1);
+        let probe = event_tx.clone();
+        let cancel_token = tokio_util::sync::CancellationToken::new();
+        let query_config = make_config(None, None);
+        let query = run_query_loop_with_events(
+            &client,
+            &mut messages,
+            &[],
+            &tool_ctx,
+            &query_config,
+            cost_tracker,
+            Some(event_tx.into()),
+            cancel_token.clone(),
+            None,
+        );
+        tokio::pin!(query);
+        // Run the turn until its one slot is full and it waits for the next.
+        let filled = async {
+            while probe.capacity() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        tokio::select! {
+            outcome = &mut query => panic!("the turn ended before the buffer filled: {outcome:?}"),
+            _ = tokio::time::timeout(std::time::Duration::from_secs(10), filled) => {}
+        }
+        assert_eq!(probe.capacity(), 0, "the buffer is full");
+        cancel_token.cancel();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), &mut query)
+            .await
+            .expect("a cancelled turn ends without waiting for the consumer");
+        assert!(matches!(outcome, QueryOutcome::Cancelled), "{outcome:?}");
+        // The consumer catches up: what the turn handed over after the cancel
+        // arrives, no stream event follows a durable one, and the channel
+        // then closes, so nothing is left holding it.
+        drop(probe);
+        let mut seen = Vec::new();
+        while let Some(event) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), stalled_consumer.recv())
+                .await
+                .expect("the channel closes once the turn's events are delivered")
+        {
+            seen.push(event);
+        }
+        let first_durable = seen
+            .iter()
+            .position(|event| !matches!(event, QueryEvent::Stream(_)))
+            .unwrap_or(seen.len());
+        assert!(
+            seen[first_durable..]
+                .iter()
+                .all(|event| !matches!(event, QueryEvent::Stream(_))),
+            "{seen:?}"
+        );
+    }
+
     async fn run_anthropic_sse_sequence_in_worktree(
         bodies: Vec<&'static str>,
         working_dir: &std::path::Path,
@@ -5596,6 +6000,7 @@ mod tests {
             output_style: claurst_core::system_prompt::OutputStyle::Default,
             output_style_prompt: None,
             working_directory: None,
+            cli_session: Default::default(),
             thinking_budget: None,
             temperature: None,
             tool_result_budget: 50_000,
@@ -5671,7 +6076,7 @@ mod tests {
         let mut messages = vec![assistant.clone()];
         assistant = Message::assistant("final placeholder");
         messages[0] = assistant.clone();
-        emit_durable_message(Some(&QueryEventSink::from(tx.clone())), &assistant);
+        emit_durable_message(Some(&QueryEventSink::from(tx.clone())), &assistant).await;
         messages = vec![Message::user("compacted summary")];
 
         let event = rx.recv().await.unwrap();
@@ -7780,6 +8185,67 @@ mod tests {
         assert!(events
             .iter()
             .all(|event| !matches!(event, QueryEvent::TurnComplete { .. })));
+    }
+
+    /// #571: a response whose usage is over the auto-compact threshold, in a
+    /// history too short to have a head to summarise, is not compacted. The
+    /// turn ends as it would have, and no status claims a compaction.
+    #[tokio::test]
+    async fn a_full_window_in_a_short_history_is_not_reported_as_compacted() {
+        // The proactive path runs only with reactive compaction off.
+        let _feature_gate_lock = REACTIVE_COMPACT_FEATURE_GATE_LOCK.lock().await;
+
+        struct FeatureGateGuard {
+            prior: Option<std::ffi::OsString>,
+        }
+
+        impl Drop for FeatureGateGuard {
+            fn drop(&mut self) {
+                match self.prior.take() {
+                    Some(value) => std::env::set_var("COVEN_CODE_FEATURE_REACTIVE_COMPACT", value),
+                    None => std::env::remove_var("COVEN_CODE_FEATURE_REACTIVE_COMPACT"),
+                }
+            }
+        }
+
+        let _feature_gate = FeatureGateGuard {
+            prior: std::env::var_os("COVEN_CODE_FEATURE_REACTIVE_COMPACT"),
+        };
+        std::env::remove_var("COVEN_CODE_FEATURE_REACTIVE_COMPACT");
+        const FULL_WINDOW_SSE: &str = concat!(
+            "event: message_start\n",
+            "data: {\"message\":{\"id\":\"full-window\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":190000,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"a full answer\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+            "event: message_stop\n",
+            "data: {}\n\n",
+        );
+        let (outcome, events, messages) =
+            run_anthropic_sse(FULL_WINDOW_SSE, Config::default()).await;
+
+        assert!(
+            matches!(&outcome, QueryOutcome::EndTurn { .. }),
+            "{outcome:?}"
+        );
+        let statuses: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                QueryEvent::Status(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !statuses.iter().any(|text| text.contains("compacted")),
+            "nothing was compacted: {statuses:?}"
+        );
+        let texts: Vec<String> = messages.iter().map(Message::get_all_text).collect();
+        assert_eq!(texts, ["test Anthropic outcome", "a full answer"]);
     }
 
     #[tokio::test]

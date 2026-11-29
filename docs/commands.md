@@ -77,7 +77,7 @@ Clear the current conversation history and start a fresh session. The session fi
 ### /exit
 **Aliases:** `quit`, `q`
 
-Exit the Coven Code REPL, like pressing `Ctrl+D` twice on an empty prompt. Finished turns are already saved. Typed while a turn runs, `/exit` waits for the turn to end, like any queued message. Quitting with `Ctrl+D` while a turn is still running stops it and saves it with your prompt and what it delivered so far. If it has not stopped within 2 seconds, for example while a tool ignores the stop, only your prompt from that turn is saved. With `COVEN_CODE_UI=next`, it then says the turn stopped, names each tool with no reported result, noting any last shown waiting for its turn or awaiting approval, and says what those did is unknown, names any finished tool whose result is not in the saved session, and gives the command to resume the session when the save succeeded. Quitting while auto-compaction runs waits up to 2 seconds for it, in both renderers. If it finishes in time, the compacted conversation is saved; otherwise the conversation is saved as it was before. In Next, quitting then prints only the command to resume, or that the session was not saved. Classic prints nothing after it exits, whether or not the save succeeded.
+Exit the Coven Code REPL, like pressing `Ctrl+D` twice on an empty prompt. Finished turns are already saved. Typed while a turn runs, `/exit` waits for the turn to end, like any queued message. Quitting with `Ctrl+D` while a turn is still running stops it and saves it with your prompt and what it delivered so far. If it has not stopped within 2 seconds, for example while a tool ignores the stop, only your prompt from that turn is saved. With `COVEN_CODE_UI=next`, it then says the turn stopped, names each tool with no reported result, noting any last shown waiting for its turn or awaiting approval, and says what those did is unknown, names any finished tool whose result is not in the saved session, and gives the command to resume the session when the save succeeded. Quitting while auto-compaction runs waits up to 2 seconds for it, in both renderers. If it finishes in time, the compacted conversation is saved; otherwise the conversation is saved as it was before. In Next, quitting then prints only the command to resume, or that the session was not saved. If the save at exit fails, both renderers print one line to stderr once the terminal is restored: `Session not saved; any earlier saved copy lacks this turn.` after a turn, or `Session not saved.` after auto-compaction. Classic prints nothing else after it exits.
 
 ```
 /exit
@@ -282,6 +282,8 @@ Common keys:
 | `autoApprove` | Auto-approve tool calls |
 
 Subcommands: `/config keybindings`, `/config theme [name]`, `/config output-style [style]`, `/config import`, `/config advisor [model|off]`, `/config color`, `/config vim`, `/config voice`, `/config statusline`, `/config terminal-setup` — each documented below or under [Display & Terminal](#display--terminal). Use `/splash` for the empty-session welcome panel.
+
+Under the Next renderer, `/config appearance` (also `/settings appearance`) lists, previews, saves, reverts and resets how Next draws. See [Next Appearance](configuration.md#next-appearance).
 
 `/config import` imports user-level Claude Code configuration (`CLAUDE.md`, `settings.json`) from `~/.claude` via an interactive dialog with preview and confirmation. It replaces the former `/import-config` command.
 
@@ -851,84 +853,31 @@ Coven Code supports **multiple named accounts per provider** — Anthropic (Clau
 
 See [Authentication Guide](./auth.md#multi-account-profiles) for the full story and on-disk layout.
 
-### /login
+### /account
 
-Authenticate with Anthropic or Codex via OAuth PKCE. Opens a browser for the flow and saves tokens under the active profile (or creates a new profile if none exists).
-
-```
-/login                            — Claude.ai OAuth (Bearer token, default)
-/login --console                  — Console OAuth (creates an API key)
-/login --codex                    — Codex / ChatGPT OAuth
-/login --label work               — name the new profile "work"
-/login --codex --label personal   — Codex login, name the profile "personal"
-```
-
-If a profile matching the JWT's email or account_id already exists, that profile is refreshed in place — re-logging-in is idempotent. Use `--label` to either name a fresh profile or to disambiguate.
-
-Subcommands: `/login switch [name]` to change the active account and `/login refresh` to force a token refresh — both documented below.
-
----
-
-### /logout
-
-Remove credentials. By default removes only the **active** profile for the provider; other stored profiles remain switchable.
+Manage named provider accounts. The active profile for each provider is marked with `*`.
 
 ```
-/logout                — clear active Anthropic profile (drops it from registry)
-/logout --codex        — clear active Codex profile
-/logout --all          — purge every Anthropic profile + clear any API key in settings
-/logout --codex --all  — purge every Codex profile
+/account list
+/account list --viable
+/account switch codex/work
+/account login codex --label work
+/account login anthropic --label personal
+/account logout --codex
+/account dedupe
 ```
 
----
+Use a provider-qualified ID to distinguish profiles that share a name. An unqualified ID works when exactly one provider has it. Coven Code exits after switching. Relaunch it to load the selected credentials. Account selection is per provider. Choose a model from that provider when you want to use the account.
 
-### /login switch
+Named Claude subscription login opens the installed Claude CLI in a separate profile directory. Choose the intended account in its browser sign-in. Only the separate Console OAuth flow uses a configured client ID. Codex also accepts `--codex`.
 
-Switch the active account for a provider. Anthropic by default; pass `--codex` for Codex. Run `/login switch` with no arguments to list every stored account and see available profile ids — the active profile in each provider is marked with `*`. Replaces the former `/switch` command.
+Use `/account list --viable` to see provider-qualified IDs, labels, and the active marker. A signed-in named Claude CLI profile, a stored Console key, an eligible engine OAuth profile, or an unexpired or refreshable Codex profile can appear here. The list reports the last successful familiar request time for each profile that has served one.
 
-```
-/login switch                    — list stored accounts across providers
-/login switch work               — set active Anthropic profile to "work"
-/login switch --codex personal   — set active Codex profile to "personal"
-```
+Use `/familiar account <familiar> <provider>/<profile-id>` to bind a roster familiar. The selection applies on its next turn and survives relaunch. Choose a model from the same provider. Run `/familiar account <familiar>` to see the selection and `/familiar account <familiar> default` to return to the session account. If a bound account expires without a refresh token or is removed, select an eligible replacement with the same command.
 
-Sample listing output:
+`/account logout` removes the active Anthropic profile by default. Use `--codex` for Codex and `--all` to remove all profiles for the selected provider. `/account dedupe` collapses duplicate Anthropic profiles for the same underlying account, keeping the active or freshest profile. Duplicate profiles share the same subscription and rate limits.
 
-```
-Anthropic:
-  * personal [pro]    kuber@personal.example
-    work     [max]    kuber@company.example
-Codex:
-    work              kuber@company.example
-```
-
----
-
-### /accounts
-
-List every stored account across providers (same listing as `/login switch`
-with no arguments). When several Anthropic profiles point at the same
-underlying account — the usual cause is importing the same Claude Code
-credential more than once — the listing flags the duplicates.
-
-```
-/accounts          — list stored accounts, flagging duplicates
-/accounts dedupe   — collapse duplicate profiles, keeping the active/freshest
-```
-
-Duplicate profiles all bill the same subscription, so switching between them
-never escapes a rate limit. The rate-limit recovery dialog offers the same
-cleanup with a single key when it detects this situation.
-
----
-
-### /login refresh
-
-Refresh the provider authentication state. Forces a token refresh without full re-authentication. Useful when a session token has expired mid-session. Replaces the former `/refresh` command.
-
-```
-/login refresh
-```
+`/account refresh` clears saved provider credentials, selected provider and model, and model caches. Run `/account connect` afterwards to reconnect.
 
 ---
 
@@ -985,7 +934,7 @@ Set the prompt bar color for the current session. Accepts standard color names o
 
 ### /status doctor
 
-Run the Coven Code diagnostics suite. Checks configuration integrity, provider connectivity, tool availability, MCP server health, and reports any issues. Replaces the former `/doctor` command.
+Run the Coven Code diagnostics suite. Checks configuration integrity, provider connectivity, tool availability, MCP server health, and reports any issues. Replaces the former `/doctor` command. On Unix, the Coven Substrate section checks the local daemon socket. On Windows, it reports that this build has no daemon client.
 
 ```
 /status doctor
@@ -1020,7 +969,7 @@ Show the "What's new" highlights for the current Coven Code release — the same
 
 ### /update
 
-Check for available updates. Queries the GitHub releases API and displays the latest version. If a newer version exists, prints the download URL or upgrade instructions. Does not auto-update. (`/upgrade` is a hidden compatibility alias.)
+Check GitHub for a newer release. When one is available, Coven Code exits the interactive session, verifies the release archive against the published SHA-256 manifest, and replaces the installed executable. Relaunch the same executable path and run `--version` to confirm the installed version. During an active response, wait for the turn to finish and enter `/update` again. If the checksum is rejected, the original executable can be relaunched at that path. Use `/update version` or `/update notes` to inspect the version or release notes.
 
 ```
 /update
@@ -1105,9 +1054,12 @@ Enable or disable sandboxed execution of shell commands. When sandbox mode is on
 ## Coven Substrate
 
 These commands integrate Coven Code with the local Coven daemon
-(`~/.coven/coven.sock`, contract `coven.daemon.v1`). They degrade
+(the socket `$COVEN_HOME/coven.sock`, or `~/.coven/coven.sock` when
+`COVEN_HOME` is unset or empty; contract `coven.daemon.v1`). They degrade
 gracefully when the daemon is absent — the daemon makes coven-code
-richer; it is not required.
+richer; it is not required. Coven Code has a daemon client only on Unix
+platforms (macOS, Linux); on Windows it never connects, so the commands that
+need the daemon report it as absent.
 
 ### /coven
 
@@ -1189,8 +1141,11 @@ the slash invocation acts as the confirmation).
 
 #### Offline behaviour
 
-When `~/.coven/coven.sock` is missing, every `/coven` subcommand
-returns the same hint:
+When the daemon socket is missing, `/coven` and `/coven status` name
+the path they checked:
+`Coven daemon socket not found at <path>.`
+followed by `Start it with /coven daemon start (or coven daemon start).`
+The other subcommands that need the daemon return:
 `Coven daemon offline. Try /coven daemon start.`
 The rest of coven-code keeps working — you just lose substrate
 integration.
@@ -1208,7 +1163,7 @@ for the canonical error code list.
 ### /handoff
 
 Hand off the current session context to a Coven familiar. Sends the
-recent transcript to `~/.coven/coven.sock` as a new session under
+recent transcript to the Coven daemon (see [Coven Substrate](#coven-substrate)) as a new session under
 the named familiar, returning the session id.
 
 ```
