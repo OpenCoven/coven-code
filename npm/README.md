@@ -19,7 +19,7 @@ npm install -g @opencoven/coven-code
 bun install -g @opencoven/coven-code
 ```
 
-On install, the correct pre-built native binary for your platform is automatically downloaded from [GitHub Releases](https://github.com/OpenCoven/coven-code/releases). No compilation required.
+When the package’s native executable is missing, postinstall downloads the platform archive from GitHub Releases and verifies its SHA-256 before extraction. When the executable already exists, postinstall reuses it offline without revalidating or replacing its bytes.
 
 ## Usage
 
