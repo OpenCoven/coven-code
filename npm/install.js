@@ -111,12 +111,6 @@ function verifyChecksum(filePath, archiveName) {
   }
 }
 
-function powershellLiteral(value) {
-  // Single-quoted PowerShell strings do not evaluate $() or variables.
-  // Doubling a quote keeps apostrophes inside the literal path.
-  return `'${value.replace(/'/g, "''")}'`;
-}
-
 async function main() {
   const { artifact, ext, archive } = getPlatform();
   const archiveName = `${artifact}${archive}`;
@@ -146,8 +140,11 @@ async function main() {
     if (archive === '.zip') {
       execFileSync('powershell', [
         '-NoProfile', '-NonInteractive', '-Command',
-        `Expand-Archive -Force -LiteralPath ${powershellLiteral(tmpPath)} -DestinationPath ${powershellLiteral(stageDir)}`
-      ]);
+        // Windows PowerShell may inherit a PowerShell 7 module path from npm's parent.
+        "$ErrorActionPreference = 'Stop'; " +
+        "Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Archive'); " +
+        'Expand-Archive -Force -LiteralPath $env:COVEN_NPM_ARCHIVE -DestinationPath .'
+      ], { cwd: stageDir, env: { ...process.env, COVEN_NPM_ARCHIVE: tmpPath } });
     } else {
       execFileSync('tar', ['-xzf', tmpPath, '-C', stageDir]);
     }
