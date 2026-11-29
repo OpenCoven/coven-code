@@ -74,6 +74,7 @@ pub enum CommandResult {
     /// Trigger the OAuth login flow (handled by the REPL in main.rs).
     /// The bool indicates whether to use Claude.ai auth (true) or Console auth (false).
     StartOAuthFlow(bool),
+    InstallUpdate(String),
     /// Trigger the OAuth login flow for a specific provider with optional
     /// human-friendly label for the new account profile.
     ///
@@ -84,6 +85,10 @@ pub enum CommandResult {
         provider: String,
         login_with_claude_ai: bool,
         label: Option<String>,
+    },
+    SwitchAccount {
+        provider: String,
+        id: String,
     },
     /// Exit the REPL.
     Exit,
@@ -104,7 +109,276 @@ pub enum CommandResult {
     RefreshProviderState,
     /// Activate a speech mode (caveman/rocky) with level, or deactivate (normal).
     /// (mode, level) — mode=None means deactivate.
-    SpeechMode { mode: Option<String>, level: String },
+    SpeechMode {
+        mode: Option<String>,
+        level: String,
+    },
+    /// A Coven daemon listing to run off the interactive loop's thread
+    /// (#580); see [`DaemonListing`].
+    DaemonListing(DaemonListing),
+}
+
+/// A Coven daemon listing a command hands back instead of waiting for the
+/// daemon on the caller's thread (#580). The interactive loop runs
+/// [`DaemonListing::run`] on a thread of its own, one listing at a time,
+/// and shows the outcome when it lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonListing {
+    Doctor {
+        report: Vec<String>,
+    },
+    Status,
+    Actions {
+        action: String,
+        args: Option<serde_json::Value>,
+    },
+    Events {
+        id: String,
+        after: Option<i64>,
+        limit: Option<u32>,
+    },
+    Capabilities,
+    Send {
+        id: String,
+        input: String,
+    },
+    Kill {
+        id: String,
+    },
+    Info {
+        id: String,
+    },
+    Log {
+        id: String,
+    },
+    /// `/coven sessions [--all]`.
+    Sessions {
+        include_archived: bool,
+    },
+    /// `/coven familiars`.
+    Familiars,
+    /// `/familiar list`: workspace agents and familiars, with the daemon's
+    /// live familiar statuses.
+    Agents {
+        working_dir: PathBuf,
+    },
+}
+
+impl DaemonListing {
+    /// The command as typed, for what the loop shows while it waits.
+    pub fn command(&self) -> &'static str {
+        match self {
+            DaemonListing::Sessions { .. } => "/coven sessions",
+            Self::Log { .. } => "/coven log",
+            Self::Info { .. } => "/coven info",
+            Self::Kill { .. } => "/coven kill",
+            Self::Send { .. } => "/coven send",
+            Self::Capabilities => "/coven capabilities",
+            Self::Events { .. } => "/coven events",
+            Self::Actions { .. } => "/coven actions",
+            Self::Status => "/coven status",
+            Self::Doctor { .. } => "/status doctor",
+            DaemonListing::Familiars => "/coven familiars",
+            DaemonListing::Agents { .. } => "/familiar list",
+        }
+    }
+
+    /// Ask the daemon and format its answer: `Ok` is the command's message,
+    /// `Err` its error. Blocks for up to the daemon client's request
+    /// timeout, so never call it on the interactive loop's thread.
+    pub fn run(&self) -> Result<String, String> {
+        use claurst_core::coven_shared::DaemonClient;
+
+        const OFFLINE: &str = "Coven daemon offline. Try `/coven daemon start`.";
+        match self {
+            DaemonListing::Sessions { include_archived } => {
+                let Some(client) = DaemonClient::new() else {
+                    return Ok(OFFLINE.to_string());
+                };
+                let sessions = if *include_archived {
+                    client.all_sessions()
+                } else {
+                    client.active_sessions()
+                };
+                sessions
+                    .map(|sessions| coven_format_sessions(&sessions, *include_archived))
+                    .map_err(|e| coven_render_error(&e))
+            }
+            DaemonListing::Familiars => {
+                let Some(client) = DaemonClient::new() else {
+                    return Ok(OFFLINE.to_string());
+                };
+                let statuses = client
+                    .familiar_statuses()
+                    .map_err(|e| coven_render_error(&e))?;
+                if statuses.is_empty() {
+                    return Ok("No familiars reported by the daemon.".to_string());
+                }
+                let mut out = String::new();
+                out.push_str(&format!(
+                    "{:<12}  {:<14}  {:<8}  active  freshness\n",
+                    "id", "display", "status"
+                ));
+                out.push_str(&format!("{}\n", "-".repeat(64)));
+                for f in &statuses {
+                    out.push_str(&format!(
+                        "{:<12}  {:<14}  {:<8}  {:>6}  {}\n",
+                        f.id, f.display_name, f.status, f.active_sessions, f.memory_freshness,
+                    ));
+                }
+                Ok(out)
+            }
+            Self::Log { id } => {
+                let Some(client) = DaemonClient::new() else {
+                    return Ok(OFFLINE.to_owned());
+                };
+                match client.session_log(id) {
+                    Ok(log) if !log.is_empty() => Ok(log),
+                    Ok(_) => Ok("(session log is empty)".to_string()),
+                    Err(e) => Err(coven_render_error(&e)),
+                }
+            }
+            Self::Info { id } => {
+                let Some(client) = DaemonClient::new() else {
+                    return Ok(OFFLINE.to_owned());
+                };
+                match client.get_session(id) {
+                    Ok(s) => {
+                        let archived = s
+                            .archived_at
+                            .as_deref()
+                            .map(|t| format!("\n  archived: {t}"))
+                            .unwrap_or_default();
+                        let title = if s.title.is_empty() {
+                            "(untitled)"
+                        } else {
+                            s.title.as_str()
+                        };
+                        Ok(format!(
+                            "Session {id}\n  harness: {h}\n  status: {st}\n  project: {root}\n  title: {t}{a}",
+                            id = s.id,
+                            h = s.harness,
+                            st = s.status,
+                            root = s.project_root,
+                            t = title,
+                            a = archived,
+                        ))
+                    }
+                    Err(e) => Err(coven_render_error(&e)),
+                }
+            }
+            Self::Kill { id } => {
+                let Some(client) = DaemonClient::new() else {
+                    return Ok(OFFLINE.to_owned());
+                };
+                match client.kill_session(id) {
+                    Ok(()) => Ok(format!("Killed session {id}.")),
+                    Err(e) => Err(coven_render_error(&e)),
+                }
+            }
+            Self::Send { id, input } => {
+                let Some(client) = DaemonClient::new() else {
+                    return Ok(OFFLINE.to_owned());
+                };
+                match client.send_input(id, input) {
+                    Ok(()) => Ok(format!("Sent input to {id}.")),
+                    Err(e) => Err(coven_render_error(&e)),
+                }
+            }
+            Self::Capabilities => {
+                let Some(client) = DaemonClient::new() else {
+                    return Ok(OFFLINE.to_owned());
+                };
+                match client.capabilities() {
+                    Ok(body) => {
+                        let pretty = serde_json::from_str::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                            .unwrap_or(body);
+                        Ok(pretty)
+                    }
+                    Err(e) => Err(coven_render_error(&e)),
+                }
+            }
+            Self::Events { id, after, limit } => {
+                let Some(client) = DaemonClient::new() else {
+                    return Ok(OFFLINE.to_owned());
+                };
+                match client.session_events(id, *after, *limit) {
+                    Ok(page) => {
+                        if page.events.is_empty() {
+                            return Ok("End of events stream.".to_string());
+                        }
+                        let mut out = String::new();
+                        out.push_str(&format!(
+                            "{:<5}  {:<16}  {:<20}  {}\n",
+                            "seq", "kind", "createdAt", "payload (truncated)"
+                        ));
+                        out.push_str(&format!("{}\n", "-".repeat(78)));
+                        for ev in &page.events {
+                            let seq = ev
+                                .seq
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| "?".to_string());
+                            let payload = if ev.payload_json.chars().count() > 36 {
+                                let s: String = ev.payload_json.chars().take(36).collect();
+                                format!("{s}…")
+                            } else {
+                                ev.payload_json.clone()
+                            };
+                            out.push_str(&format!(
+                                "{:<5}  {:<16}  {:<20}  {}\n",
+                                seq, ev.kind, ev.created_at, payload
+                            ));
+                        }
+                        if page.has_more {
+                            if let Some(next) = page.next_after_seq {
+                                out.push_str(&format!(
+                                    "\nMore events available — `/coven events {id} --after {next}`."
+                                ));
+                            } else {
+                                out.push_str("\nMore events available.");
+                            }
+                        } else {
+                            out.push_str("\nEnd of events stream.");
+                        }
+                        Ok(out)
+                    }
+                    Err(e) => Err(coven_render_error(&e)),
+                }
+            }
+            Self::Actions { action, args } => {
+                let Some(client) = DaemonClient::new() else {
+                    return Ok(OFFLINE.to_owned());
+                };
+                match client.control_action(action, args.clone()) {
+                    Ok(res) => {
+                        let mut out = format!(
+                            "action: {a}\nstatus: {st}\naccepted: {acc}\nok: {ok}",
+                            a = res.action,
+                            st = res.status,
+                            acc = res.accepted,
+                            ok = res.ok,
+                        );
+                        if let Some(r) = res.reason {
+                            out.push_str(&format!("\nreason: {r}"));
+                        }
+                        Ok(out)
+                    }
+                    Err(e) => Err(coven_render_error(&e)),
+                }
+            }
+            Self::Doctor { report } => {
+                Ok(finish_doctor_report(report.clone(), DaemonClient::new()))
+            }
+            Self::Status => Ok(DaemonClient::new()
+                .map(|client| coven_format_health(&client))
+                .unwrap_or_else(|| OFFLINE.to_owned())),
+            DaemonListing::Agents { working_dir } => {
+                Ok(named_commands::agents_listing(working_dir))
+            }
+        }
+    }
 }
 
 /// Every slash command implements this trait.
@@ -2875,82 +3149,96 @@ impl SlashCommand for DoctorCommand {
         // the api version + structured-error capability so users can tell
         // at a glance whether `/coven` integration is fully wired up.
         lines.push("Coven Substrate".to_string());
-        match claurst_core::coven_shared::DaemonClient::new() {
-            None => {
-                // Name the socket path the client uses, which follows
-                // COVEN_HOME. On Unix that is the file `DaemonClient::new`
-                // just looked for; elsewhere it opens no socket and always
-                // lands here.
-                lines.push(match claurst_core::coven_shared::daemon_socket_path() {
-                    Some(sock) => format!("  • Daemon not installed (no {})", sock.display()),
-                    None => "  • Daemon not installed (no socket path: COVEN_HOME is unset or \
+        if claurst_core::coven_shared::DaemonClient::new().is_some() {
+            CommandResult::DaemonListing(DaemonListing::Doctor { report: lines })
+        } else {
+            CommandResult::Message(finish_doctor_report(lines, None))
+        }
+    }
+}
+
+fn finish_doctor_report(
+    mut lines: Vec<String>,
+    client: Option<claurst_core::coven_shared::DaemonClient>,
+) -> String {
+    match client {
+        #[cfg(not(unix))]
+        None => {
+            lines.push("  • The Coven daemon client is unsupported on this platform.".to_string())
+        }
+        #[cfg(unix)]
+        None => {
+            // Name the socket path the client uses, which follows
+            // COVEN_HOME. On Unix that is the file `DaemonClient::new`
+            // just looked for.
+            lines.push(match claurst_core::coven_shared::daemon_socket_path() {
+                Some(sock) => format!("  • Daemon not installed (no {})", sock.display()),
+                None => "  • Daemon not installed (no socket path: COVEN_HOME is unset or \
                              empty and no home directory was found)"
-                        .to_string(),
-                });
-                lines.push(
-                    "    Install: npm install -g @opencoven/coven  →  coven daemon start"
-                        .to_string(),
-                );
-            }
-            Some(client) => {
-                if !client.is_online() {
-                    lines.push("  ✗ Daemon socket present but not responding".to_string());
-                    lines.push("    Try: coven daemon restart".to_string());
-                } else {
-                    match client.health() {
-                        Ok(h) => {
-                            let api_ok = h.api_version == COVEN_DAEMON_EXPECTED_API;
-                            let marker = if api_ok { "✓" } else { "⚠" };
+                    .to_string(),
+            });
+            lines.push(
+                "    Install: npm install -g @opencoven/coven  →  coven daemon start".to_string(),
+            );
+        }
+        Some(client) => {
+            if !client.is_online() {
+                lines.push("  ✗ Daemon socket present but not responding".to_string());
+                lines.push("    Try: coven daemon restart".to_string());
+            } else {
+                match client.health() {
+                    Ok(h) => {
+                        let api_ok = h.api_version == COVEN_DAEMON_EXPECTED_API;
+                        let marker = if api_ok { "✓" } else { "⚠" };
+                        lines.push(format!(
+                            "  {} Daemon online ({}, coven {})",
+                            marker,
+                            if h.api_version.is_empty() {
+                                "unknown api"
+                            } else {
+                                h.api_version.as_str()
+                            },
+                            if h.coven_version.is_empty() {
+                                "?"
+                            } else {
+                                h.coven_version.as_str()
+                            },
+                        ));
+                        if !api_ok && !h.api_version.is_empty() {
                             lines.push(format!(
-                                "  {} Daemon online ({}, coven {})",
-                                marker,
-                                if h.api_version.is_empty() {
-                                    "unknown api"
-                                } else {
-                                    h.api_version.as_str()
-                                },
-                                if h.coven_version.is_empty() {
-                                    "?"
-                                } else {
-                                    h.coven_version.as_str()
-                                },
-                            ));
-                            if !api_ok && !h.api_version.is_empty() {
-                                lines.push(format!(
-                                    "    Expected {COVEN_DAEMON_EXPECTED_API}; \
+                                "    Expected {COVEN_DAEMON_EXPECTED_API}; \
                                      `/coven` features may not work."
+                            ));
+                        }
+                        match client.active_sessions() {
+                            Ok(sessions) => {
+                                lines.push(format!(
+                                    "  • Active daemon sessions: {}",
+                                    sessions.iter().filter(|s| s.is_live()).count()
                                 ));
                             }
-                            match client.active_sessions() {
-                                Ok(sessions) => {
-                                    lines.push(format!(
-                                        "  • Active daemon sessions: {}",
-                                        sessions.iter().filter(|s| s.is_live()).count()
-                                    ));
-                                }
-                                Err(e) => {
-                                    lines.push(format!("  ⚠ Could not list sessions: {e}"));
-                                }
-                            }
-                            match client.familiar_statuses() {
-                                Ok(fams) => {
-                                    lines.push(format!("  • Familiars registered: {}", fams.len()));
-                                }
-                                Err(_) => {
-                                    // Familiar listing is best-effort.
-                                }
+                            Err(e) => {
+                                lines.push(format!("  ⚠ Could not list sessions: {e}"));
                             }
                         }
-                        Err(e) => {
-                            lines.push(format!("  ⚠ Health check failed: {e}"));
+                        match client.familiar_statuses() {
+                            Ok(fams) => {
+                                lines.push(format!("  • Familiars registered: {}", fams.len()));
+                            }
+                            Err(_) => {
+                                // Familiar listing is best-effort.
+                            }
                         }
+                    }
+                    Err(e) => {
+                        lines.push(format!("  ⚠ Health check failed: {e}"));
                     }
                 }
             }
         }
-
-        CommandResult::Message(lines.join("\n"))
     }
+
+    lines.join("\n")
 }
 
 // ---- /login --------------------------------------------------------------
@@ -2967,12 +3255,8 @@ impl SlashCommand for LoginCommand {
         "Authenticate with Anthropic or Codex (multi-account)"
     }
     fn help(&self) -> &str {
-        "Usage: /login [--console] [--codex] [--label <name>]\n\n\
-         Start an OAuth login. Anthropic OAuth requires a configured Coven\n\
-         client ID via COVEN_CODE_ANTHROPIC_OAUTH_CLIENT_ID; use\n\
-         ANTHROPIC_API_KEY until that client is configured. Pass `--codex` to\n\
-         add a ChatGPT/Codex account. `--label work` names the saved profile so\n\
-         you can switch to it later by that name.\n\n\
+        "Usage: /account login [anthropic|codex] [--console] [--label <name>]\n\n\
+         Sign into a Claude subscription through the installed Claude CLI, or use `codex` for ChatGPT login. `--console` uses the separate Console flow. `--label work` names the saved profile. Use /account list --viable to see its ID and /familiar account <familiar> <provider>/<id> to select it.\n\n\
          Subcommands (absorbing the former /switch and /refresh):\n\
            /login switch [name]  — switch the active account for a provider\n\
            /login refresh        — clear saved provider auth and model caches"
@@ -2988,16 +3272,32 @@ impl SlashCommand for LoginCommand {
             "refresh" => return RefreshCommand.execute(rest, ctx).await,
             _ => {}
         }
-        let tokens: Vec<&str> = args.split_whitespace().collect();
-        let use_codex = tokens.contains(&"--codex");
-        let login_with_claude_ai = !tokens.contains(&"--console");
-        let label = parse_label_arg(&tokens);
-
-        let provider = if use_codex {
-            claurst_core::accounts::PROVIDER_CODEX
-        } else {
-            claurst_core::accounts::PROVIDER_ANTHROPIC
-        };
+        use claurst_core::accounts::{PROVIDER_ANTHROPIC, PROVIDER_CODEX};
+        let mut provider = None;
+        let mut login_with_claude_ai = true;
+        let mut label = None;
+        let mut tokens = args.split_whitespace();
+        while let Some(token) = tokens.next() {
+            match token {
+                "codex" | "--codex" if provider.is_none() => provider = Some(PROVIDER_CODEX),
+                "anthropic" if provider.is_none() => provider = Some(PROVIDER_ANTHROPIC),
+                "--console" => login_with_claude_ai = false,
+                "--label" | "-l" if label.is_none() => {
+                    let Some(name) = tokens.next().filter(|name| !name.starts_with('-')) else {
+                        return CommandResult::Error("Provide a name after --label.".to_string());
+                    };
+                    label = Some(name.to_string());
+                }
+                token if label.is_none() && token.starts_with("--label=") && token.len() > 8 => {
+                    label = Some(token[8..].to_string());
+                }
+                _ => return CommandResult::Error(self.help().to_string()),
+            }
+        }
+        let provider = provider.unwrap_or(PROVIDER_ANTHROPIC);
+        if provider == PROVIDER_CODEX && !login_with_claude_ai {
+            return CommandResult::Error("--console applies only to Anthropic login.".to_string());
+        }
 
         CommandResult::StartLoginForProvider {
             provider: provider.to_string(),
@@ -3005,19 +3305,6 @@ impl SlashCommand for LoginCommand {
             label,
         }
     }
-}
-
-fn parse_label_arg(tokens: &[&str]) -> Option<String> {
-    let mut it = tokens.iter();
-    while let Some(t) = it.next() {
-        if *t == "--label" || *t == "-l" {
-            return it.next().map(|s| s.to_string());
-        }
-        if let Some(rest) = t.strip_prefix("--label=") {
-            return Some(rest.to_string());
-        }
-    }
-    None
 }
 
 // ---- /logout -------------------------------------------------------------
@@ -3147,6 +3434,11 @@ impl SlashCommand for AccountsCommand {
                 Err(err) => CommandResult::Error(format!("Dedupe failed: {err}")),
             };
         }
+        let viable_only = match args.trim() {
+            "" => false,
+            "--viable" => true,
+            _ => return CommandResult::Error("Usage: /account list [--viable]".to_string()),
+        };
         let registry = claurst_core::accounts::AccountRegistry::load();
         let mut out = String::new();
         for (provider, label) in [
@@ -3155,22 +3447,57 @@ impl SlashCommand for AccountsCommand {
         ] {
             let profiles = registry.list(provider);
             let active = registry.active(provider);
-            if profiles.is_empty() {
-                out.push_str(&format!("{}: (no accounts stored)\n", label));
-                continue;
+            if !viable_only {
+                if profiles.is_empty() {
+                    out.push_str(&format!("{}: (no accounts stored)\n", label));
+                    continue;
+                }
+                out.push_str(&format!("{}:\n", label));
             }
-            out.push_str(&format!("{}:\n", label));
             for p in profiles {
                 let marker = if active == Some(&p.id) { "*" } else { " " };
+                if viable_only {
+                    let account = claurst_core::accounts::FamiliarAccount {
+                        provider: provider.to_owned(),
+                        id: p.id.clone(),
+                    };
+                    if account.eligible().await {
+                        let label = p.label.as_deref().unwrap_or(&p.id);
+                        let transport = if p.claude_cli { "Claude CLI · " } else { "" };
+                        let access = match account.last_success() {
+                            Some(time) => {
+                                format!("last successful familiar request {}", time.to_rfc3339())
+                            }
+                            None => "locally eligible, provider request unverified".to_owned(),
+                        };
+                        out.push_str(&format!(
+                            "  {marker} {provider}/{} ({label}) — {transport}{access}\n",
+                            p.id
+                        ));
+                    }
+                    continue;
+                }
                 let email = p.email.as_deref().unwrap_or("");
                 let tier = p
                     .subscription_tier
                     .as_deref()
                     .map(|t| format!(" [{}]", t))
                     .unwrap_or_default();
-                out.push_str(&format!("  {} {}{}  {}\n", marker, p.id, tier, email));
+                out.push_str(&format!(
+                    "  {marker} {provider}/{} ({}){tier}  {email}\n",
+                    p.id,
+                    p.label.as_deref().unwrap_or(&p.id)
+                ));
             }
         }
+        if viable_only {
+            return CommandResult::Message(if out.is_empty() {
+                "No profiles with readable credentials. Run /account login to add one.".to_string()
+            } else {
+                format!("Familiar account candidates:\n{}", out.trim_end())
+            });
+        }
+        out.push_str("\nSelect with /account switch <provider>/<profile-id>. Add another with /account login --codex --label <name> or /account login --label <name>.");
         let duplicates = claurst_core::accounts::count_duplicate_anthropic_profiles(&registry);
         if duplicates > 0 {
             out.push_str(&format!(
@@ -3203,10 +3530,9 @@ impl SlashCommand for SwitchCommand {
         "Switch the active account for a provider"
     }
     fn help(&self) -> &str {
-        "Usage: /switch [--codex] <profile-id>\n\n\
-         Make a stored account active. Defaults to Anthropic; pass `--codex`\n\
-         to switch the Codex account instead. Run /switch with no arguments\n\
-         to list stored accounts and see available profile ids."
+        "Usage: /account switch <provider>/<profile-id> or /account switch <profile-id>\n\n\
+         Select a stored account. An unqualified profile ID must be unique across providers.\n\
+         Run /account list to see available profile IDs."
     }
 
     async fn execute(&self, args: &str, ctx: &mut CommandContext) -> CommandResult {
@@ -3214,29 +3540,44 @@ impl SlashCommand for SwitchCommand {
         if args.trim().is_empty() {
             return AccountsCommand.execute("", ctx).await;
         }
-        let tokens: Vec<&str> = args.split_whitespace().collect();
-        let use_codex = tokens.contains(&"--codex");
-        let provider = if use_codex {
-            claurst_core::accounts::PROVIDER_CODEX
-        } else {
-            claurst_core::accounts::PROVIDER_ANTHROPIC
+        use claurst_core::accounts::{AccountRegistry, PROVIDER_ANTHROPIC, PROVIDER_CODEX};
+        let registry = AccountRegistry::load();
+        let tokens: Vec<_> = args.split_whitespace().collect();
+        let (provider, id) = match tokens.as_slice() {
+            ["--codex", id] | [id, "--codex"] if !id.starts_with('-') => (PROVIDER_CODEX, *id),
+            [selection] => match selection.split_once('/') {
+                Some((provider @ (PROVIDER_ANTHROPIC | PROVIDER_CODEX), id)) if !id.is_empty() => {
+                    (provider, id)
+                }
+                None if !selection.starts_with('-') => {
+                    match (registry.get(PROVIDER_ANTHROPIC, selection), registry.get(PROVIDER_CODEX, selection)) {
+                        (Some(_), None) => (PROVIDER_ANTHROPIC, *selection),
+                        (None, Some(_)) => (PROVIDER_CODEX, *selection),
+                        (Some(_), Some(_)) => return CommandResult::Error(format!("Profile '{selection}' exists under both providers. Use /account switch <provider>/{selection}.")),
+                        (None, None) => return CommandResult::Error(format!("Profile '{selection}' was not found. Run /account list.")),
+                    }
+                }
+                _ => return CommandResult::Error(self.help().to_string()),
+            },
+            _ => return CommandResult::Error(self.help().to_string()),
         };
-        let display = if use_codex { "Codex" } else { "Anthropic" };
-        let id = tokens.iter().find(|t| !t.starts_with("--"));
 
-        let Some(id) = id else {
+        if registry.get(provider, id).is_none() {
             return CommandResult::Error(format!(
-                "Usage: /switch {}<profile-id> (try /accounts to see options)",
-                if use_codex { "--codex " } else { "" }
+                "Profile '{provider}/{id}' was not found. Run /account list."
             ));
-        };
-
-        let mut registry = claurst_core::accounts::AccountRegistry::load();
-        match registry.switch_to(provider, id) {
-            Ok(()) => {
-                CommandResult::Message(format!("Switched {} active account to '{}'.", display, id))
-            }
-            Err(e) => CommandResult::Error(format!("{}", e)),
+        }
+        if registry
+            .get(provider, id)
+            .is_some_and(|profile| profile.claude_cli)
+        {
+            return CommandResult::Error(format!(
+                "Select this Claude CLI profile with /familiar account <familiar> anthropic/{id}."
+            ));
+        }
+        CommandResult::SwitchAccount {
+            provider: provider.to_string(),
+            id: id.to_string(),
         }
     }
 }
@@ -3766,6 +4107,8 @@ impl SlashCommand for ReviewCommand {
             stop_sequences: vec![],
             thinking: None,
             provider_options: serde_json::Value::Object(Default::default()),
+            working_dir: Some(ctx.working_dir.clone()),
+            cli_session: Default::default(),
             permission_mode: None,
         };
 
@@ -6022,6 +6365,8 @@ impl SlashCommand for RenameCommand {
             stop_sequences: vec![],
             thinking: None,
             provider_options: serde_json::Value::Object(Default::default()),
+            working_dir: Some(ctx.working_dir.clone()),
+            cli_session: Default::default(),
             permission_mode: None,
         };
 
@@ -7258,8 +7603,7 @@ impl SlashCommand for UpgradeCommand {
     }
     fn help(&self) -> &str {
         "Usage: /update [version|notes]\n\n\
-         Checks GitHub releases for the latest version of Coven.\n\
-         If a newer version is available, shows where to download it.\n\
+         Installs the latest release and exits so you can restart Coven Code.\n\
          Use /update version to show the installed version or /update notes for highlights."
     }
 
@@ -7270,30 +7614,21 @@ impl SlashCommand for UpgradeCommand {
             "notes" | "release-notes" => {
                 return ReleaseNotesCommand.execute(remaining_args, ctx).await
             }
-            _ => {}
+            "" => {}
+            _ => return CommandResult::Error(self.help().to_string()),
         }
         let current = claurst_core::constants::APP_VERSION;
 
         match fetch_latest_release(current).await {
             Ok(latest) => {
-                if latest.version == current {
+                if !claurst_core::update_check::is_newer(&latest.version, current) {
                     CommandResult::Message(format!(
                         "Coven v{current} - you are up to date.\n\
                          Release page: {}",
                         latest.url
                     ))
                 } else {
-                    CommandResult::Message(format!(
-                        "Update available!\n\
-                         Current version:  v{current}\n\
-                         Latest version:   v{}\n\
-                         Release page:     {}\n\n\
-                         Upgrade in place (recommended):\n\
-                           coven-code upgrade\n\n\
-                         Or build from source:\n\
-                           cargo install coven-code --force",
-                        latest.version, latest.url
-                    ))
+                    CommandResult::InstallUpdate(latest.version)
                 }
             }
             Err(e) => CommandResult::Message(format!(
@@ -9072,6 +9407,7 @@ impl SlashCommand for FamiliarCommand {
          /familiar incant ...       Change the model's speech incantation\n\
          /familiar whisper <text>   Ask a side question without history\n\
          /familiar handoff <name>   Hand the current work to a familiar in the TUI\n\
+         /familiar account <name> [provider/id|default]   Inspect or change its account\n\
          /familiar info <name>      Details for any familiar or agent\n\
          /familiar list|create|edit|delete [name]   Manage workspace agents\n\
          /familiar new <id> [name]  Create a familiar (standalone; writes ~/.coven/familiars.toml)\n\
@@ -9091,11 +9427,81 @@ impl SlashCommand for FamiliarCommand {
         let (head, rest) = grouped_commands::split_subcommand(trimmed);
 
         match head {
+            "account" => {
+                use claurst_core::accounts::FamiliarAccount;
+                let mut args = rest.split_whitespace();
+                let Some(familiar) = args.next() else {
+                    return CommandResult::Message("Usage: /familiar account <familiar> [<provider>/<profile-id>|default]. See /account list --viable.".into());
+                };
+                let familiar = familiar.to_lowercase();
+                if !current_familiar_roster()
+                    .iter()
+                    .any(|(id, _, _)| id.eq_ignore_ascii_case(&familiar))
+                {
+                    return CommandResult::Error(
+                        "Unknown familiar. Run /familiar to see the roster.".into(),
+                    );
+                }
+                let selection = args.next();
+                if args.next().is_some() {
+                    return CommandResult::Error(
+                        "Specify exactly one provider/profile-id or default.".into(),
+                    );
+                }
+                let result = match selection {
+                    None => match FamiliarAccount::load(&familiar) {
+                        Ok(Some(account)) => {
+                            let status = if account.eligible().await {
+                                "locally eligible"
+                            } else {
+                                "unavailable; select another account"
+                            };
+                            Ok(format!(
+                                "{familiar} uses {}/{} ({status}).",
+                                account.provider, account.id
+                            ))
+                        }
+                        Ok(None) => Ok(format!("{familiar} uses the session default.")),
+                        Err(e) => Err(e),
+                    },
+                    Some("default") => FamiliarAccount::clear(&familiar)
+                        .map(|()| format!("{familiar} uses the session default.")),
+                    Some(value) => {
+                        let Some((provider, id)) = value.split_once('/') else {
+                            return CommandResult::Error(
+                                "Use a provider-qualified ID from /account list --viable.".into(),
+                            );
+                        };
+                        let account = FamiliarAccount {
+                            provider: provider.to_owned(),
+                            id: id.to_owned(),
+                        };
+                        if !account.eligible().await {
+                            return CommandResult::Error(
+                                "Account unavailable. Choose an ID from /account list --viable."
+                                    .into(),
+                            );
+                        }
+                        account.save(&familiar).map(|()| format!("{familiar} uses {value} for the next turn. Select a {provider} model with /model."))
+                    }
+                };
+                return match result {
+                    Ok(message) => CommandResult::Message(message),
+                    Err(e) => CommandResult::Error(format!("Familiar account: {e}")),
+                };
+            }
             "incant" => return IncantCommand.execute(rest, ctx).await,
             "whisper" => return BtwCommand.execute(rest, ctx).await,
             "handoff" => return CommandResult::Silent,
             // Workspace agent management (absorbed from /agents via /agent).
-            "list" | "create" | "edit" | "delete" => {
+            // The list reads live familiar statuses from the daemon, off the
+            // loop's thread (#580).
+            "list" => {
+                return CommandResult::DaemonListing(DaemonListing::Agents {
+                    working_dir: ctx.working_dir.clone(),
+                })
+            }
+            "create" | "edit" | "delete" => {
                 return execute_named_command_from_slash("agents", trimmed, ctx);
             }
             // Manager-executor architecture (absorbed from /managed-agents).
@@ -10271,7 +10677,7 @@ impl SlashCommand for CovenCommand {
         // No subcommand → status. Matches `coven` (default) UX in coven-cli.
         if sub.is_empty() || sub == "status" {
             match DaemonClient::new() {
-                Some(client) => return CommandResult::Message(coven_format_health(&client)),
+                Some(_) => return CommandResult::DaemonListing(DaemonListing::Status),
                 None => {
                     let not_found = match claurst_core::coven_shared::daemon_socket_path() {
                         Some(sock) => {
@@ -10295,72 +10701,40 @@ impl SlashCommand for CovenCommand {
 
         match sub {
             // Read-only listings — use the in-process client.
+            // The daemon is asked off the loop's thread (#580).
             "sessions" => {
                 let include_archived = rest.split_whitespace().any(|t| t == "--all" || t == "-a");
-                let Some(client) = DaemonClient::new() else {
+                if DaemonClient::new().is_none() {
                     return CommandResult::Message(
                         "Coven daemon offline. Try `/coven daemon start`.".to_string(),
                     );
-                };
-                let result = if include_archived {
-                    client.all_sessions()
-                } else {
-                    client.active_sessions()
-                };
-                match result {
-                    Ok(sessions) => {
-                        CommandResult::Message(coven_format_sessions(&sessions, include_archived))
-                    }
-                    Err(e) => CommandResult::Error(coven_render_error(&e)),
                 }
+                CommandResult::DaemonListing(DaemonListing::Sessions { include_archived })
             }
 
             // Native-API verbs. The daemon's HTTP contract exposes these
             // directly, so we hit it in-process and bypass the shell-out
             // path entirely.
             "familiars" => {
-                let Some(client) = DaemonClient::new() else {
+                if DaemonClient::new().is_none() {
                     return CommandResult::Message(
                         "Coven daemon offline. Try `/coven daemon start`.".to_string(),
                     );
-                };
-                let statuses = match client.familiar_statuses() {
-                    Ok(s) => s,
-                    Err(e) => return CommandResult::Error(coven_render_error(&e)),
-                };
-                if statuses.is_empty() {
-                    return CommandResult::Message(
-                        "No familiars reported by the daemon.".to_string(),
-                    );
                 }
-                let mut out = String::new();
-                out.push_str(&format!(
-                    "{:<12}  {:<14}  {:<8}  active  freshness\n",
-                    "id", "display", "status"
-                ));
-                out.push_str(&format!("{}\n", "-".repeat(64)));
-                for f in &statuses {
-                    out.push_str(&format!(
-                        "{:<12}  {:<14}  {:<8}  {:>6}  {}\n",
-                        f.id, f.display_name, f.status, f.active_sessions, f.memory_freshness,
-                    ));
-                }
-                CommandResult::Message(out)
+                CommandResult::DaemonListing(DaemonListing::Familiars)
             }
             "log" => {
                 if rest.is_empty() {
                     return CommandResult::Error("Usage: /coven log <session-id>".to_string());
                 }
-                let Some(client) = DaemonClient::new() else {
+                if DaemonClient::new().is_none() {
                     return CommandResult::Message(
                         "Coven daemon offline. Try `/coven daemon start`.".to_string(),
                     );
-                };
-                match client.session_log(rest) {
-                    Ok(log) if !log.is_empty() => CommandResult::Message(log),
-                    Ok(_) => CommandResult::Message("(session log is empty)".to_string()),
-                    Err(e) => CommandResult::Error(coven_render_error(&e)),
                 }
+                CommandResult::DaemonListing(DaemonListing::Log {
+                    id: rest.to_owned(),
+                })
             }
             "send" => {
                 let mut split = rest.splitn(2, char::is_whitespace);
@@ -10371,46 +10745,36 @@ impl SlashCommand for CovenCommand {
                         "Usage: /coven send <session-id> <text>".to_string(),
                     );
                 }
-                let Some(client) = DaemonClient::new() else {
+                if DaemonClient::new().is_none() {
                     return CommandResult::Message(
                         "Coven daemon offline. Try `/coven daemon start`.".to_string(),
                     );
-                };
-                match client.send_input(id, input) {
-                    Ok(()) => CommandResult::Message(format!("Sent input to {id}.")),
-                    Err(e) => CommandResult::Error(coven_render_error(&e)),
                 }
+                CommandResult::DaemonListing(DaemonListing::Send {
+                    id: id.to_owned(),
+                    input: input.to_owned(),
+                })
             }
             "kill" => {
                 if rest.is_empty() {
                     return CommandResult::Error("Usage: /coven kill <session-id>".to_string());
                 }
-                let Some(client) = DaemonClient::new() else {
+                if DaemonClient::new().is_none() {
                     return CommandResult::Message(
                         "Coven daemon offline. Try `/coven daemon start`.".to_string(),
                     );
-                };
-                match client.kill_session(rest) {
-                    Ok(()) => CommandResult::Message(format!("Killed session {rest}.")),
-                    Err(e) => CommandResult::Error(coven_render_error(&e)),
                 }
+                CommandResult::DaemonListing(DaemonListing::Kill {
+                    id: rest.to_owned(),
+                })
             }
             "capabilities" => {
-                let Some(client) = DaemonClient::new() else {
+                if DaemonClient::new().is_none() {
                     return CommandResult::Message(
                         "Coven daemon offline. Try `/coven daemon start`.".to_string(),
                     );
-                };
-                match client.capabilities() {
-                    Ok(body) => {
-                        let pretty = serde_json::from_str::<serde_json::Value>(&body)
-                            .ok()
-                            .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                            .unwrap_or(body);
-                        CommandResult::Message(pretty)
-                    }
-                    Err(e) => CommandResult::Error(coven_render_error(&e)),
                 }
+                CommandResult::DaemonListing(DaemonListing::Capabilities)
             }
             "runtimes" => {
                 let mut json = false;
@@ -10427,35 +10791,14 @@ impl SlashCommand for CovenCommand {
                 if rest.is_empty() {
                     return CommandResult::Error("Usage: /coven info <session-id>".to_string());
                 }
-                let Some(client) = DaemonClient::new() else {
+                if DaemonClient::new().is_none() {
                     return CommandResult::Message(
                         "Coven daemon offline. Try `/coven daemon start`.".to_string(),
                     );
-                };
-                match client.get_session(rest) {
-                    Ok(s) => {
-                        let archived = s
-                            .archived_at
-                            .as_deref()
-                            .map(|t| format!("\n  archived: {t}"))
-                            .unwrap_or_default();
-                        let title = if s.title.is_empty() {
-                            "(untitled)"
-                        } else {
-                            s.title.as_str()
-                        };
-                        CommandResult::Message(format!(
-                            "Session {id}\n  harness: {h}\n  status: {st}\n  project: {root}\n  title: {t}{a}",
-                            id = s.id,
-                            h = s.harness,
-                            st = s.status,
-                            root = s.project_root,
-                            t = title,
-                            a = archived,
-                        ))
-                    }
-                    Err(e) => CommandResult::Error(coven_render_error(&e)),
                 }
+                CommandResult::DaemonListing(DaemonListing::Info {
+                    id: rest.to_owned(),
+                })
             }
             "events" => {
                 if rest.is_empty() {
@@ -10493,53 +10836,16 @@ impl SlashCommand for CovenCommand {
                         }
                     }
                 }
-                let Some(client) = DaemonClient::new() else {
+                if DaemonClient::new().is_none() {
                     return CommandResult::Message(
                         "Coven daemon offline. Try `/coven daemon start`.".to_string(),
                     );
-                };
-                match client.session_events(id, after, limit) {
-                    Ok(page) => {
-                        if page.events.is_empty() {
-                            return CommandResult::Message("End of events stream.".to_string());
-                        }
-                        let mut out = String::new();
-                        out.push_str(&format!(
-                            "{:<5}  {:<16}  {:<20}  {}\n",
-                            "seq", "kind", "createdAt", "payload (truncated)"
-                        ));
-                        out.push_str(&format!("{}\n", "-".repeat(78)));
-                        for ev in &page.events {
-                            let seq = ev
-                                .seq
-                                .map(|n| n.to_string())
-                                .unwrap_or_else(|| "?".to_string());
-                            let payload = if ev.payload_json.chars().count() > 36 {
-                                let s: String = ev.payload_json.chars().take(36).collect();
-                                format!("{s}…")
-                            } else {
-                                ev.payload_json.clone()
-                            };
-                            out.push_str(&format!(
-                                "{:<5}  {:<16}  {:<20}  {}\n",
-                                seq, ev.kind, ev.created_at, payload
-                            ));
-                        }
-                        if page.has_more {
-                            if let Some(next) = page.next_after_seq {
-                                out.push_str(&format!(
-                                    "\nMore events available — `/coven events {id} --after {next}`."
-                                ));
-                            } else {
-                                out.push_str("\nMore events available.");
-                            }
-                        } else {
-                            out.push_str("\nEnd of events stream.");
-                        }
-                        CommandResult::Message(out)
-                    }
-                    Err(e) => CommandResult::Error(coven_render_error(&e)),
                 }
+                CommandResult::DaemonListing(DaemonListing::Events {
+                    id: id.to_owned(),
+                    after,
+                    limit,
+                })
             }
             "actions" => {
                 if rest.is_empty() {
@@ -10562,27 +10868,15 @@ impl SlashCommand for CovenCommand {
                         }
                     }
                 };
-                let Some(client) = DaemonClient::new() else {
+                if DaemonClient::new().is_none() {
                     return CommandResult::Message(
                         "Coven daemon offline. Try `/coven daemon start`.".to_string(),
                     );
-                };
-                match client.control_action(action, args) {
-                    Ok(res) => {
-                        let mut out = format!(
-                            "action: {a}\nstatus: {st}\naccepted: {acc}\nok: {ok}",
-                            a = res.action,
-                            st = res.status,
-                            acc = res.accepted,
-                            ok = res.ok,
-                        );
-                        if let Some(r) = res.reason {
-                            out.push_str(&format!("\nreason: {r}"));
-                        }
-                        CommandResult::Message(out)
-                    }
-                    Err(e) => CommandResult::Error(coven_render_error(&e)),
                 }
+                CommandResult::DaemonListing(DaemonListing::Actions {
+                    action: action.to_owned(),
+                    args,
+                })
             }
 
             // Verbs that shell out — the daemon's HTTP API does not expose
@@ -12435,6 +12729,7 @@ mod tests {
             "permissions sandbox",
             "update version",
             "update notes",
+            "familiar account",
             "familiar incant",
             "familiar whisper",
             "familiar handoff",
@@ -12466,6 +12761,7 @@ mod tests {
             "effort fast",
             "export share",
             "export copy",
+            "familiar account",
             "familiar incant",
             "familiar whisper",
             "familiar list",
@@ -13027,12 +13323,16 @@ mod tests {
         let mut ctx = make_ctx();
         let command = find_command("agent").unwrap();
 
-        // /agent list routes to the named agents command.
+        // /agent list routes to the named agents command's listing, read
+        // off the loop's thread.
         let result = command.execute("list", &mut ctx).await;
-        assert!(
-            matches!(result, CommandResult::Message(_)),
-            "/agent list should route to the named agents command"
-        );
+        let CommandResult::DaemonListing(listing) = result else {
+            panic!("/agent list should route to the agents listing, got {result:?}");
+        };
+        assert_eq!(listing.command(), "/familiar list");
+        assert!(listing
+            .run()
+            .is_ok_and(|text| text.starts_with("Available Agents")));
 
         // /agent managed routes to the managed-agents surface.
         let result = command.execute("managed", &mut ctx).await;
@@ -13213,7 +13513,7 @@ mod tests {
         let mut ctx = make_ctx();
         assert!(
             matches!(execute_command("/help account login", &mut ctx).await,
-            Some(CommandResult::Message(message)) if message.contains("/account login") && message.contains("--codex"))
+            Some(CommandResult::Message(message)) if message.contains("Usage: /account login [anthropic|codex|--codex] [--console] [--label <name>]"))
         );
         assert!(
             matches!(execute_command("/help feedback usability report", &mut ctx).await,
@@ -13298,9 +13598,15 @@ mod tests {
                 // Either the daemon is installed and we report status/version,
                 // or it isn't and we point at the install hint. Both paths
                 // must produce a non-empty section.
+                #[cfg(unix)]
                 let has_status = msg.contains("Daemon online")
                     || msg.contains("Daemon socket present")
                     || msg.contains("Daemon not installed");
+                #[cfg(not(unix))]
+                let has_status = msg
+                    .contains("The Coven daemon client is unsupported on this platform.")
+                    && !msg.contains("Daemon not installed")
+                    && !msg.contains("npm install -g @opencoven/coven");
                 assert!(
                     has_status,
                     "/doctor substrate section is empty, got:\n{msg}"
@@ -13396,6 +13702,26 @@ mod tests {
                 assert_eq!(label.as_deref(), Some("work"));
             }
             other => panic!("expected StartLoginForProvider, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn account_login_accepts_named_providers_and_rejects_bad_flags() {
+        let mut ctx = make_ctx();
+        assert!(matches!(
+            execute_command("/account login codex --label work", &mut ctx).await,
+            Some(CommandResult::StartLoginForProvider { provider, label, .. })
+                if provider == "codex" && label.as_deref() == Some("work")
+        ));
+        for input in [
+            "/account login codex --console",
+            "/account login --label --codex",
+            "/account login unknown",
+        ] {
+            assert!(matches!(
+                execute_command(input, &mut ctx).await,
+                Some(CommandResult::Error(_))
+            ));
         }
     }
 
@@ -14048,6 +14374,7 @@ mod tests {
     /// (`$COVEN_HOME/coven.sock`), not a fixed `~/.coven` path. The guard
     /// points HOME and COVEN_HOME at a fresh tempdir with no socket, so this
     /// never reads the real `~/.coven` or reaches a running daemon.
+    #[cfg(unix)]
     #[test]
     fn doctor_names_the_socket_under_coven_home() {
         let guard = CommandEnvGuard::with_coven_home(None);
@@ -14184,10 +14511,15 @@ mod tests {
                 ],
             );
             let mut ctx = make_ctx();
-            let result = coven.execute("send dead-session hello", &mut ctx).await;
+            let CommandResult::DaemonListing(request) =
+                coven.execute("send dead-session hello", &mut ctx).await
+            else {
+                panic!("command should defer its daemon request");
+            };
+            let result = request.run();
             let _ = server.join();
             match result {
-                CommandResult::Error(msg) => {
+                Err(msg) => {
                     assert!(
                         msg.contains("session_not_live"),
                         "expected session_not_live code, got: {msg}"
@@ -14215,10 +14547,14 @@ mod tests {
                 ],
             );
             let mut ctx = make_ctx();
-            let result = coven.execute("info ghost", &mut ctx).await;
+            let CommandResult::DaemonListing(request) = coven.execute("info ghost", &mut ctx).await
+            else {
+                panic!("command should defer its daemon request");
+            };
+            let result = request.run();
             let _ = server.join();
             match result {
-                CommandResult::Error(msg) => {
+                Err(msg) => {
                     assert!(
                         msg.contains("session_not_found"),
                         "expected session_not_found code, got: {msg}"
@@ -14244,20 +14580,147 @@ mod tests {
             );
             let mut ctx = make_ctx();
             let result = coven.execute("sessions", &mut ctx).await;
-            let _ = server.join();
-            match result {
-                CommandResult::Message(msg) => {
-                    assert!(
-                        msg.contains("abc-123"),
-                        "expected session id in list, got: {msg}"
-                    );
-                    assert!(msg.contains("openclaw"), "expected harness, got: {msg}");
-                    assert!(msg.contains("hello world"), "expected title, got: {msg}");
+            let CommandResult::DaemonListing(listing) = result else {
+                panic!("expected a daemon listing from /coven sessions, got {result:?}");
+            };
+            assert_eq!(
+                listing,
+                DaemonListing::Sessions {
+                    include_archived: false
                 }
-                other => panic!("expected Message from /coven sessions, got {other:?}"),
-            }
+            );
+            let msg = listing.run().expect("the daemon answered");
+            let _ = server.join();
+            assert!(
+                msg.contains("abc-123"),
+                "expected session id in list, got: {msg}"
+            );
+            assert!(msg.contains("openclaw"), "expected harness, got: {msg}");
+            assert!(msg.contains("hello world"), "expected title, got: {msg}");
             std::fs::remove_file(&sock_path).ok();
         }
+    }
+
+    /// #580: the three daemon listings return to the event loop at once. A
+    /// daemon that accepts every connection and never answers used to hold
+    /// each of them for the whole request timeout, with nothing drawn or
+    /// read meanwhile.
+    //
+    // The env guard is held across `.await` on purpose, as in
+    // `coven_command_integrates_with_daemon_mock`: `COVEN_HOME` must stay
+    // pinned to this test's directory throughout, and the lock only
+    // serializes tests in this file.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_daemon_listings_do_not_wait_for_the_daemon() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let guard = CommandEnvGuard::with_coven_home(None);
+        let coven_home = guard.coven_home().to_path_buf();
+        std::fs::write(
+            coven_home.join("familiars.toml"),
+            "[[familiar]]\nid = \"wisp\"\n",
+        )
+        .unwrap();
+        // Accepts every connection and holds it open, silent.
+        let listener =
+            std::os::unix::net::UnixListener::bind(coven_home.join("coven.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let silent = {
+            let stop = Arc::clone(&stop);
+            let accepted = Arc::clone(&accepted);
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            accepted.fetch_add(1, Ordering::AcqRel);
+                            held.push(stream);
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            })
+        };
+
+        for (input, command) in [
+            ("/coven sessions", "/coven sessions"),
+            ("/coven familiars", "/coven familiars"),
+            ("/familiar list", "/familiar list"),
+            ("/coven info abc", "/coven info"),
+            ("/coven events abc", "/coven events"),
+            ("/coven log abc", "/coven log"),
+            ("/coven kill abc", "/coven kill"),
+            ("/coven send abc text", "/coven send"),
+            ("/coven actions ping", "/coven actions"),
+            ("/coven capabilities", "/coven capabilities"),
+            ("/coven status", "/coven status"),
+        ] {
+            let mut ctx = make_ctx();
+            let started = std::time::Instant::now();
+            let result = execute_command(input, &mut ctx).await;
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "{input} held the event loop for {elapsed:?}: {result:?}"
+            );
+            // The daemon is asked only when the loop runs the listing.
+            let Some(CommandResult::DaemonListing(listing)) = result else {
+                panic!("{input} did not hand back a daemon listing: {result:?}");
+            };
+            assert_eq!(listing.command(), command);
+            assert_eq!(
+                accepted.load(Ordering::Acquire),
+                0,
+                "{input} asked the daemon"
+            );
+        }
+        stop.store(true, Ordering::Release);
+        silent.join().unwrap();
+    }
+
+    /// The listings' answers once the daemon gives them: `/coven familiars`
+    /// formats the statuses, and a daemon error is the listing's error.
+    /// (`/familiar list` reads statuses through a process-wide cache, so its
+    /// badge is covered by the agents view's own tests.)
+    #[cfg(unix)]
+    #[test]
+    fn daemon_listings_format_the_daemon_answer() {
+        use std::io::{Read, Write};
+
+        let guard = CommandEnvGuard::with_coven_home(None);
+        let coven_home = guard.coven_home().to_path_buf();
+        let listener =
+            std::os::unix::net::UnixListener::bind(coven_home.join("coven.sock")).unwrap();
+        let answers = [
+            "HTTP/1.0 200 OK\r\n\r\n[{\"id\":\"wisp\",\"display_name\":\"Wisp\",\"status\":\"online\",\"active_sessions\":2}]",
+            "HTTP/1.0 500 Internal Server Error\r\n\r\n{\"error\":{\"code\":\"store_unavailable\",\"message\":\"Store is down.\"}}",
+        ];
+        let server = std::thread::spawn(move || {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+
+        let familiars = DaemonListing::Familiars.run().expect("the daemon answered");
+        assert!(
+            familiars.contains("wisp") && familiars.contains("Wisp"),
+            "{familiars}"
+        );
+        let error = DaemonListing::Sessions {
+            include_archived: true,
+        }
+        .run()
+        .expect_err("the daemon refused");
+        assert!(error.contains("store_unavailable"), "{error}");
+        server.join().unwrap();
     }
 
     /// `/coven status` and `/status doctor` count only live sessions as
@@ -14325,24 +14788,21 @@ mod tests {
 
         let mut ctx = make_ctx();
         let coven = find_command("coven").expect("/coven command must be registered");
-        let status = coven.execute("status", &mut ctx).await;
+        let CommandResult::DaemonListing(status) = coven.execute("status", &mut ctx).await else {
+            panic!("daemon status must run on the worker");
+        };
+        let status = status.run().unwrap();
         let status_cmd = find_command("status").expect("/status must be registered");
-        let doctor = status_cmd.execute("doctor", &mut ctx).await;
+        let CommandResult::DaemonListing(doctor) = status_cmd.execute("doctor", &mut ctx).await
+        else {
+            panic!("daemon diagnostics must run on the worker");
+        };
+        let doctor = doctor.run().unwrap();
         stop.store(true, Ordering::SeqCst);
         let _ = server.join();
 
-        match status {
-            CommandResult::Message(msg) => {
-                assert!(msg.contains("active sessions: 2\n"), "{msg}");
-            }
-            other => panic!("expected Message from /coven status, got {other:?}"),
-        }
-        match doctor {
-            CommandResult::Message(msg) => {
-                assert!(msg.contains("Active daemon sessions: 2\n"), "{msg}");
-            }
-            other => panic!("expected Message from /status doctor, got {other:?}"),
-        }
+        assert!(status.contains("active sessions: 2\n"), "{status}");
+        assert!(doctor.contains("Active daemon sessions: 2\n"), "{doctor}");
     }
 
     #[test]
