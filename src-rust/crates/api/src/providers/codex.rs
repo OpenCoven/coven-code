@@ -41,6 +41,7 @@ use crate::provider_types::{
     StreamEvent, SystemPromptStyle,
 };
 
+use crate::providers::http_util::error_with_causes;
 use crate::providers::responses_input::to_responses_input;
 
 /// Extract a `Retry-After` delay (in seconds) from response headers, if the
@@ -489,7 +490,7 @@ impl CodexProvider {
                     provider: self.id.clone(),
                     message: format!(
                         "HTTP request failed: {}",
-                        crate::providers::http_util::error_with_causes(&error.without_url())
+                        error_with_causes(&error.without_url())
                     ),
                     status: None,
                     body: None,
@@ -515,7 +516,10 @@ impl CodexProvider {
         let retry_after = retry_after_from_headers(resp.headers());
         let text = resp.text().await.map_err(|e| ProviderError::Other {
             provider: self.id.clone(),
-            message: format!("Failed to read response body: {}", e),
+            message: format!(
+                "Failed to read response body: {}",
+                error_with_causes(&e.without_url())
+            ),
             status: Some(status),
             body: None,
         })?;
@@ -549,7 +553,10 @@ impl CodexProvider {
             let retry_after = retry_after_from_headers(resp.headers());
             let text = resp.text().await.map_err(|e| ProviderError::Other {
                 provider: self.id.clone(),
-                message: format!("Failed to read response body: {}", e),
+                message: format!(
+                    "Failed to read response body: {}",
+                    error_with_causes(&e.without_url())
+                ),
                 status: Some(status),
                 body: None,
             })?;
@@ -717,7 +724,7 @@ impl CodexProvider {
                     Err(e) => {
                         yield Err(ProviderError::StreamError {
                             provider: provider_id.clone(),
-                            message: format!("Stream read error: {}", e),
+                            message: format!("Stream read error: {}", error_with_causes(&e.without_url())),
                             partial_response: None,
                         });
                         return;

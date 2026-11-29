@@ -282,3 +282,48 @@ async fn persistent_refusal_exhausts_retry_allowance_and_retains_cause() {
     assert!(dispatch.was_attempted());
     assert_eq!(routes.attempts.load(Ordering::SeqCst), 6);
 }
+
+#[tokio::test]
+async fn truncated_http_body_reports_the_transport_cause_without_replay() {
+    for streaming in [false, true] {
+        let (provider, routes, listener) = fixture(0).await;
+        let server = tokio::spawn(async move {
+            let mut socket = read_request(&listener).await;
+            let body = if streaming {
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"prefix\"}\n\n"
+            } else {
+                "{"
+            };
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len() + 1
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+        });
+        let error = if streaming {
+            let mut stream = provider.create_message_stream(request()).await.unwrap();
+            let mut text = String::new();
+            let error = loop {
+                match stream.next().await.expect("expected stream error") {
+                    Ok(StreamEvent::TextDelta { text: delta, .. }) => text.push_str(&delta),
+                    Err(error) => break error,
+                    _ => {}
+                }
+            };
+            assert_eq!(text, "prefix");
+            assert!(stream.next().await.is_none());
+            error
+        } else {
+            provider.create_message(request()).await.unwrap_err()
+        };
+        server.await.unwrap();
+        let text = error.to_string().to_lowercase();
+        assert!(
+            text.contains("end of file") || text.contains("unexpected eof"),
+            "{text}"
+        );
+        assert!(!text.contains("bearer-canary") && !text.contains("account-canary"));
+        assert_eq!(routes.attempts.load(Ordering::SeqCst), 1);
+    }
+}
