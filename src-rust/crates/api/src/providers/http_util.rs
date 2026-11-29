@@ -22,8 +22,11 @@ pub const DEFAULT_PROVIDER_TIMEOUT: Duration = Duration::from_secs(600);
 /// Build a default `reqwest::Client` for a provider adapter, propagating
 /// any builder failure as a structured [`ProviderError::Other`] so the
 /// registry can skip the provider instead of crashing the process.
-pub fn build_default_http_client(provider: &ProviderId) -> Result<reqwest::Client, ProviderError> {
-    reqwest::Client::builder()
+pub fn build_default_http_client(
+    provider: &ProviderId,
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::Client, ProviderError> {
+    builder
         .timeout(DEFAULT_PROVIDER_TIMEOUT)
         .build()
         .map_err(|e| ProviderError::Other {
@@ -100,7 +103,9 @@ mod tests {
         let addr = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
             .expect("loopback port");
-        let client = build_default_http_client(&ProviderId::new("test")).expect("client");
+        let client =
+            build_default_http_client(&ProviderId::new("test"), reqwest::Client::builder())
+                .expect("client");
         let error = client
             .get(format!("http://{addr}/"))
             .send()
@@ -118,7 +123,8 @@ mod tests {
         // primarily guards against a regression in the timeout arg or the
         // ProviderError mapping.
         let pid = ProviderId::new("test");
-        let client = build_default_http_client(&pid).expect("client must build");
+        let client =
+            build_default_http_client(&pid, reqwest::Client::builder()).expect("client must build");
         // Smoke-check: the client is usable.
         let _ = client.get("http://127.0.0.1:1").build();
     }

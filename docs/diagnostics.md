@@ -15,3 +15,9 @@ Each opted-in file is capped at 1 MiB. When the next event would exceed the cap,
 On Unix the directory is owner-only (0700), and files are created owner-only (0600). Windows uses inherited filesystem ACLs. Treat diagnostics as private: debug messages can include paths and request details; inspect them before copying or sharing them.
 
 Failure to open an explicitly requested log stops startup with its directory in the error, before terminal setup. A later write failure stops file logging and adds a warning with the path to the terminal. The bounded memory tail remains available through `/status logs`. The file sink never falls back to terminal stderr.
+
+## Codex connection failures
+
+When a Codex model request fails, the error includes the transport cause. An initial connection refusal, connect timeout, or unreachable host or network can recover automatically. The engine retries up to five times with jittered exponential backoff starting at one second. Stop cancels the pending retry. If the error persists, check the host or proxy named in your network configuration.
+
+A connection lost after sending the request leaves delivery uncertain. The engine reports the failure without resending the prompt. If a stream ends early, inspect any partial output before deciding whether to start another turn. On a Codex setup without an Anthropic client, WebFetch can still extract plain text from HTML.
