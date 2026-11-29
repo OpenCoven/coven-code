@@ -52,3 +52,14 @@ $code = $LASTEXITCODE
 $after = (Get-FileHash -LiteralPath $exe).Hash
 Write-Host "Offline reuse exit=$code before=$before after=$after"
 if ($code -ne 0 -or $before -ne $after) { throw 'Offline reuse failed' }
+
+# Pin the maintainer's offline-reuse decision with different, inert bytes.
+# This final scratch fixture is never executed as a program.
+[IO.File]::WriteAllText($exe, 'existing offline copy')
+$fixtureHash = (Get-FileHash -LiteralPath $exe).Hash
+if ($fixtureHash -eq $referenceHash) { throw 'Offline fixture must differ from the release executable' }
+& node --require $preload $installer
+$code = $LASTEXITCODE
+$after = (Get-FileHash -LiteralPath $exe).Hash
+Write-Host "Offline differing bytes exit=$code before=$fixtureHash after=$after"
+if ($code -ne 0 -or $fixtureHash -ne $after) { throw 'Existing offline bytes were rejected or replaced' }
