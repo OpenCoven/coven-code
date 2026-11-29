@@ -1928,6 +1928,18 @@ pub mod config {
         Ok(())
     }
 
+    // A non-default top-level limit overrides its nested counterpart. When
+    // resetting that override to its default, the nested value becomes active.
+    fn set_file_limit(top: &mut usize, nested: &mut usize, default: usize, value: usize) {
+        if *top != default {
+            *top = value;
+            if value != default {
+                return;
+            }
+        }
+        *nested = value;
+    }
+
     fn patch_changed_fields(
         document: &mut serde_json::Value,
         before: &serde_json::Value,
@@ -2060,6 +2072,24 @@ pub mod config {
                 staged.persist(target).map_err(|error| error.error)?;
             }
             Ok(())
+        }
+
+        pub fn set_file_autocomplete_limit(&mut self, value: usize) {
+            set_file_limit(
+                &mut self.file_autocomplete_limit,
+                &mut self.config.file_autocomplete_limit,
+                default_file_autocomplete_limit(),
+                value,
+            );
+        }
+
+        pub fn set_file_injection_max_size(&mut self, value: usize) {
+            set_file_limit(
+                &mut self.file_injection_max_size,
+                &mut self.config.file_injection_max_size,
+                default_file_injection_max_size(),
+                value,
+            );
         }
 
         /// Apply an interactive edit to the latest user file. Patch only fields

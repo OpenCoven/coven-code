@@ -210,6 +210,12 @@ fn settings_save_only_edited_child() {
             value,
             "{query} must apply live"
         );
+        let reloaded = Settings::load_sync().unwrap().effective_config();
+        assert_eq!(
+            serde_json::to_value(reloaded).unwrap()[key],
+            value,
+            "{query} after reload"
+        );
         press(&mut screen, &mut config, KeyCode::Esc);
     }
     type_text(&mut screen, &mut config, "show current directory");
@@ -225,6 +231,36 @@ fn settings_save_only_edited_child() {
             .as_deref(),
         Some("external-global-model")
     );
+    // A non-default top-level limit takes precedence over a nested value.
+    // Edit the active representation, then reset it to its documented default.
+    for (query, key, default) in [
+        ("file autocomplete limit", "fileAutocompleteLimit", 15),
+        ("file injection max size", "fileInjectionMaxSize", 100),
+    ] {
+        expected[key] = serde_json::json!(37);
+        std::fs::write(&file, expected.to_string()).unwrap();
+        for (old, new) in [(37, 24), (24, default)] {
+            screen.open();
+            type_text(&mut screen, &mut config, query);
+            press(&mut screen, &mut config, KeyCode::Enter);
+            assert_eq!(screen.edit_value, old.to_string());
+            for _ in 0..screen.edit_value.len() {
+                press(&mut screen, &mut config, KeyCode::Backspace);
+            }
+            type_text(&mut screen, &mut config, &new.to_string());
+            press(&mut screen, &mut config, KeyCode::Enter);
+            expected[key] = serde_json::json!(new);
+            if new == default {
+                expected["config"][key] = serde_json::json!(new);
+            }
+            let actual: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(actual, expected);
+            let reloaded = Settings::load_sync().unwrap().effective_config();
+            assert_eq!(serde_json::to_value(reloaded).unwrap()[key], new);
+            assert_eq!(serde_json::to_value(&config).unwrap()[key], new);
+        }
+    }
     println!("settings-save-only-edited-fixture-complete");
 }
 

@@ -144,20 +144,13 @@ impl SettingsScreen {
         };
         self.disable_claude_mds = self.settings_snapshot.config.disable_claude_mds;
         self.file_injection_enabled = self.settings_snapshot.config.file_injection_enabled;
-        self.file_autocomplete_limit = self
-            .settings_snapshot
-            .config
-            .file_autocomplete_limit
-            .to_string();
+        let effective = self.settings_snapshot.effective_config();
+        self.file_autocomplete_limit = effective.file_autocomplete_limit.to_string();
         self.file_autocomplete_show_hidden_files = self
             .settings_snapshot
             .config
             .file_autocomplete_show_hidden_files;
-        self.file_injection_max_size = self
-            .settings_snapshot
-            .config
-            .file_injection_max_size
-            .to_string();
+        self.file_injection_max_size = effective.file_injection_max_size.to_string();
     }
 
     pub fn open(&mut self) {
@@ -240,7 +233,21 @@ impl SettingsScreen {
         }
         self.save_edit(|settings| {
             for (field, value) in &changes {
-                apply_edit(&mut settings.config, field, value);
+                match field.as_str() {
+                    "fileAutocompleteLimit" => {
+                        if let Ok(limit) = value.parse() {
+                            settings.set_file_autocomplete_limit(limit);
+                        }
+                    }
+                    "fileInjectionMaxSize" => {
+                        if let Ok(size) = value.parse() {
+                            settings.set_file_injection_max_size(size);
+                        }
+                    }
+                    _ => {
+                        apply_edit(&mut settings.config, field, value);
+                    }
+                }
             }
         });
     }
