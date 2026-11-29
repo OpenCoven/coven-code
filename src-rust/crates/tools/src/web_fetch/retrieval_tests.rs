@@ -512,3 +512,56 @@ async fn ambient_proxy_cannot_redirect_the_restricted_client() {
         "ambient proxy received a connection"
     );
 }
+
+#[tokio::test]
+async fn codex_plain_text_fallback_is_quiet_without_an_anthropic_client() {
+    // Resolve credentials exactly as headless mode does, in a fresh process
+    // with neither caller credentials nor a stored account.
+    const CHILD: &str = "COVEN_TEST_WEBFETCH_NO_CREDENTIALS";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "codex_plain_text_fallback_is_quiet_without_an_anthropic_client",
+                "--nocapture",
+            ])
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("COVEN_PARENT")
+            .env(CHILD, "1")
+            .env("COVEN_CODE_HOME", home.path().join("engine"))
+            .env("COVEN_HOME", home.path().join("coven"))
+            .env("HOME", home.path())
+            .current_dir(home.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert!(!stderr.contains("WARN"), "{stderr}");
+        return;
+    }
+
+    let _logs = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .finish(),
+    );
+    let mut ctx = context();
+    ctx.config.provider = Some("codex".into());
+    let html = "<body><p>Local fallback text</p></body>";
+    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
+    let (_server, url, client) = fixture(vec![response.into_bytes()]).await;
+    let directory = tempfile::tempdir().unwrap();
+    let params = WebFetchInput {
+        url: url.to_string(),
+        prompt: None,
+    };
+    let result = fetch_page(&params, &ctx, &url, &client, directory.path()).await;
+    assert!(!result.is_error);
+    assert!(result.content.contains("Local fallback text"));
+    let metadata: Retrieval = serde_json::from_value(result.metadata.unwrap()).unwrap();
+    assert_eq!(metadata.extraction, Extraction::HtmlToText);
+}
