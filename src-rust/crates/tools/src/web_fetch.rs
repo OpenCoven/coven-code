@@ -188,6 +188,10 @@ async fn semantic_extraction(html: &str, ctx: &ToolContext) -> Option<String> {
     // Try to create an Anthropic client from the config
     let client = match claurst_api::AnthropicClient::from_config(&ctx.config) {
         Ok(c) => c,
+        Err(error) if error.is::<reqwest::Error>() => {
+            warn!("Failed to initialize the HTTP client for WebFetch semantic extraction");
+            return None;
+        }
         Err(_) => {
             // Expected whenever the configured provider isn't Anthropic: the
             // plain-text conversion is used instead. Headless runs print WARN
