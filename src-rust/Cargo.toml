@@ -66,6 +66,8 @@ tempfile = "3"
 # Atomic no-clobber config-home publication.
 rustix = { version = "1.1.4", features = ["fs"] }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+# Coven daemon socket connects with a deadline.
+socket2 = "0.6"
 dirs = "5"
 which = "8"
 once_cell = "1"
@@ -74,17 +76,17 @@ dashmap = "6"
 indexmap = { version = "2", features = ["serde"] }
 bytes = "1"
 base64 = "0.22"
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
 getrandom = "0.4"
-enigo = "0.2"
+enigo = "0.6"
 xcap = { version = "0.3.3", features = ["vendored"] }
 url = "2"
 mime = "0.3"
 urlencoding = "2"
 open = "5"
 qrcode = "0.14"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 icy_sixel = "0.5"
 image = { version = "0.25", features = ["png", "jpeg"] }
 

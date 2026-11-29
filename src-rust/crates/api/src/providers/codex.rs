@@ -13,6 +13,9 @@
 //   so we use the `CODEX_MODELS` constant from `claurst-core`.
 
 use parking_lot::Mutex;
+use std::cell::Cell;
+use std::error::Error;
+use std::io::ErrorKind;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -38,6 +41,7 @@ use crate::provider_types::{
     StreamEvent, SystemPromptStyle,
 };
 
+use crate::providers::http_util::error_with_causes;
 use crate::providers::responses_input::to_responses_input;
 
 /// Extract a `Retry-After` delay (in seconds) from response headers, if the
@@ -53,6 +57,27 @@ fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<u64>
 // CodexProvider
 // ---------------------------------------------------------------------------
 
+// A connect error on a redirected hop cannot establish that the original POST
+// was never received. Scope this observation to the individual send future.
+tokio::task_local! {
+    static FOLLOWED_REDIRECT: Cell<bool>;
+}
+
+fn transient_connect_failure(error: &reqwest::Error) -> bool {
+    error.is_connect()
+        && std::iter::successors(error.source(), |&cause| cause.source())
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|io| {
+                matches!(
+                    io.kind(),
+                    ErrorKind::ConnectionRefused
+                        | ErrorKind::TimedOut
+                        | ErrorKind::NetworkUnreachable
+                        | ErrorKind::HostUnreachable
+                )
+            })
+}
+
 struct RefreshedToken {
     access_token: String,
     refresh_token: Option<String>,
@@ -64,6 +89,7 @@ pub struct CodexProvider {
     http_client: reqwest::Client,
     /// Mutable token cache: updated in-place when a refresh succeeds.
     tokens: Arc<Mutex<CodexTokens>>,
+    profile_id: Option<String>,
     goal_authority: Option<(GoalTurn, GoalTurnPermission)>,
     #[cfg(test)]
     test_endpoints: Option<(String, String)>,
@@ -71,12 +97,24 @@ pub struct CodexProvider {
 
 impl CodexProvider {
     pub fn new(tokens: CodexTokens) -> Result<Self, ProviderError> {
+        Self::with_client_builder(tokens, reqwest::Client::builder())
+    }
+
+    fn with_client_builder(
+        tokens: CodexTokens,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self, ProviderError> {
         let id = ProviderId::new(ProviderId::CODEX);
-        let http_client = crate::providers::http_util::build_default_http_client(&id)?;
+        let builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let _ = FOLLOWED_REDIRECT.try_with(|seen| seen.set(true));
+            reqwest::redirect::Policy::default().redirect(attempt)
+        }));
+        let http_client = crate::providers::http_util::build_default_http_client(&id, builder)?;
         Ok(Self {
             id,
             http_client,
             tokens: Arc::new(Mutex::new(tokens)),
+            profile_id: None,
             goal_authority: None,
             #[cfg(test)]
             test_endpoints: None,
@@ -88,6 +126,7 @@ impl CodexProvider {
             id: self.id.clone(),
             http_client: self.http_client.clone(),
             tokens: self.tokens.clone(),
+            profile_id: self.profile_id.clone(),
             goal_authority: Some((turn.clone(), permission)),
             #[cfg(test)]
             test_endpoints: self.test_endpoints.clone(),
@@ -117,11 +156,25 @@ impl CodexProvider {
     /// Construct from stored tokens; returns `None` if no tokens are saved or
     /// if the HTTP client could not be built.
     pub fn from_stored() -> Option<Self> {
+        let registry = claurst_core::accounts::AccountRegistry::load();
+        if let Some(id) = registry.active(claurst_core::accounts::PROVIDER_CODEX) {
+            return Self::from_profile(id);
+        }
         let tokens = get_codex_tokens()?;
         if tokens.access_token.is_empty() {
             return None;
         }
         Self::new(tokens).ok()
+    }
+
+    pub(crate) fn from_profile(id: &str) -> Option<Self> {
+        let tokens = claurst_core::oauth_config::load_codex_tokens_for_profile(id)?;
+        if tokens.access_token.trim().is_empty() {
+            return None;
+        }
+        let mut provider = Self::new(tokens).ok()?;
+        provider.profile_id = Some(id.to_owned());
+        Some(provider)
     }
 
     // -----------------------------------------------------------------------
@@ -278,7 +331,11 @@ impl CodexProvider {
         }
         updated.expires_at = new_expires_at;
 
-        if let Err(e) = save_codex_tokens(&updated) {
+        let persisted = match &self.profile_id {
+            Some(id) => claurst_core::oauth_config::save_codex_tokens_for_profile(&updated, id),
+            None => save_codex_tokens(&updated),
+        };
+        if let Err(e) = persisted {
             warn!("Failed to persist refreshed Codex tokens: {}", e);
         }
 
@@ -383,16 +440,21 @@ impl CodexProvider {
     // HTTP call
     // -----------------------------------------------------------------------
 
-    async fn send_responses_request(
+    async fn send_model_request(
         &self,
         request: &ProviderRequest,
-    ) -> Result<ProviderResponse, ProviderError> {
+        streaming: bool,
+    ) -> Result<reqwest::Response, ProviderError> {
         self.validate_goal_request()?;
         let token = self.access_token().await?;
         let account_id = self.account_id();
-
-        let body = Self::build_responses_body(request);
-
+        let mut body = Self::build_responses_body(request);
+        let accept = if streaming {
+            body["stream"] = json!(true);
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
         #[cfg(not(test))]
         let endpoint = CODEX_API_ENDPOINT;
         #[cfg(test)]
@@ -400,33 +462,64 @@ impl CodexProvider {
             .test_endpoints
             .as_ref()
             .map_or(CODEX_API_ENDPOINT, |urls| urls.1.as_str());
-        let builder = self
-            .http_client
-            .post(endpoint)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json");
-        let builder = self.codex_headers(builder, &token, account_id.as_deref());
 
-        let builder = builder.json(&body);
-        // OAuth preparation may await refresh HTTP/body reads. Recheck at the
-        // actual model-send boundary after that preparation has completed.
-        self.validate_goal_request()?;
-        if let Some((turn, _)) = &self.goal_authority {
-            turn.mark_request_attempted();
+        let policy = crate::RetryConfig::default();
+        let mut retries = 0;
+        loop {
+            let builder = self.http_client.post(endpoint).header("Accept", accept);
+            let builder = self
+                .codex_headers(builder, &token, account_id.as_deref())
+                .json(&body);
+            // Both OAuth preparation and retry backoff can outlive this turn's authority.
+            self.validate_goal_request()?;
+            if let Some((turn, _)) = &self.goal_authority {
+                turn.mark_request_attempted();
+            }
+            crate::model_dispatch::mark_attempted();
+            let (result, redirected) = FOLLOWED_REDIRECT
+                .scope(Cell::new(false), async {
+                    (builder.send().await, FOLLOWED_REDIRECT.with(Cell::get))
+                })
+                .await;
+            let error = match result {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+            if redirected || retries == policy.max_retries || !transient_connect_failure(&error) {
+                return Err(ProviderError::Other {
+                    provider: self.id.clone(),
+                    message: format!(
+                        "HTTP request failed: {}",
+                        error_with_causes(&error.without_url())
+                    ),
+                    status: None,
+                    body: None,
+                });
+            }
+            let delay = policy.delay_for_attempt(retries);
+            retries += 1;
+            debug!(
+                retries,
+                ?delay,
+                "Retrying Codex connection before model delivery"
+            );
+            tokio::time::sleep(delay).await;
         }
-        crate::model_dispatch::mark_attempted();
-        let resp = builder.send().await.map_err(|e| ProviderError::Other {
-            provider: self.id.clone(),
-            message: format!("HTTP request failed: {}", e),
-            status: None,
-            body: None,
-        })?;
+    }
 
+    async fn send_responses_request(
+        &self,
+        request: &ProviderRequest,
+    ) -> Result<ProviderResponse, ProviderError> {
+        let resp = self.send_model_request(request, false).await?;
         let status = resp.status().as_u16();
         let retry_after = retry_after_from_headers(resp.headers());
         let text = resp.text().await.map_err(|e| ProviderError::Other {
             provider: self.id.clone(),
-            message: format!("Failed to read response body: {}", e),
+            message: format!(
+                "Failed to read response body: {}",
+                error_with_causes(&e.without_url())
+            ),
             status: Some(status),
             body: None,
         })?;
@@ -454,48 +547,16 @@ impl CodexProvider {
         &self,
         request: &ProviderRequest,
     ) -> Result<reqwest::Response, ProviderError> {
-        self.validate_goal_request()?;
-        let token = self.access_token().await?;
-        let account_id = self.account_id();
-
-        let mut body = Self::build_responses_body(request);
-        body["stream"] = json!(true);
-
-        #[cfg(not(test))]
-        let endpoint = CODEX_API_ENDPOINT;
-        #[cfg(test)]
-        let endpoint = self
-            .test_endpoints
-            .as_ref()
-            .map_or(CODEX_API_ENDPOINT, |urls| urls.1.as_str());
-        let builder = self
-            .http_client
-            .post(endpoint)
-            .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream");
-        let builder = self.codex_headers(builder, &token, account_id.as_deref());
-
-        let builder = builder.json(&body);
-        // OAuth preparation may await refresh HTTP/body reads. Recheck at the
-        // actual model-send boundary after that preparation has completed.
-        self.validate_goal_request()?;
-        if let Some((turn, _)) = &self.goal_authority {
-            turn.mark_request_attempted();
-        }
-        crate::model_dispatch::mark_attempted();
-        let resp = builder.send().await.map_err(|e| ProviderError::Other {
-            provider: self.id.clone(),
-            message: format!("HTTP request failed: {}", e),
-            status: None,
-            body: None,
-        })?;
-
+        let resp = self.send_model_request(request, true).await?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&(status as usize)) {
             let retry_after = retry_after_from_headers(resp.headers());
             let text = resp.text().await.map_err(|e| ProviderError::Other {
                 provider: self.id.clone(),
-                message: format!("Failed to read response body: {}", e),
+                message: format!(
+                    "Failed to read response body: {}",
+                    error_with_causes(&e.without_url())
+                ),
                 status: Some(status),
                 body: None,
             })?;
@@ -663,7 +724,7 @@ impl CodexProvider {
                     Err(e) => {
                         yield Err(ProviderError::StreamError {
                             provider: provider_id.clone(),
-                            message: format!("Stream read error: {}", e),
+                            message: format!("Stream read error: {}", error_with_causes(&e.without_url())),
                             partial_response: None,
                         });
                         return;
@@ -1377,3 +1438,6 @@ mod goal_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod connect_retry_tests;
