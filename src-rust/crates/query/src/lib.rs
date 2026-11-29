@@ -2781,7 +2781,15 @@ async fn run_query_loop_inner(
                     // Stalled attempts may have been visible and billable even
                     // though they never reached a protocol terminal event.
                     // Preserve them before issuing a fresh request.
-                    if provider_stream_stalled && retries_left > 0 {
+                    if provider_stream_stalled
+                        && claurst_api::registry::canonical_provider_id(&provider_id_str)
+                            == claurst_core::provider_id::ProviderId::CODEX
+                    {
+                        terminal_stream_error = Some(ClaudeError::Api(format!(
+                            "Codex stream stalled after {} seconds of silence. The server accepted the request. Review any partial output before sending another turn.",
+                            provider_stall_timeout.as_secs()
+                        )));
+                    } else if provider_stream_stalled && retries_left > 0 {
                         finalize_stalled_attempt_before_retry(
                             messages,
                             &mut assistant_msg,
@@ -2803,8 +2811,7 @@ async fn run_query_loop_inner(
                                 .await;
                         }
                         continue;
-                    }
-                    if provider_stream_stalled {
+                    } else if provider_stream_stalled {
                         terminal_stream_error = Some(ClaudeError::Api(format!(
                             "Provider '{}' stream stalled after all retry attempts",
                             provider_id_str

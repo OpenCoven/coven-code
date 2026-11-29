@@ -34,6 +34,6 @@ Resume with `--resume <session_id> --max-turns N` and a continuation prompt, usi
 
 ### Codex transport recovery
 
-Both streaming and non-streaming Codex calls mark the goal and model dispatch immediately before sending. A refused initial connection and its transport retries share one model round. Token accounting uses reported model usage. The provider checks the captured goal again after backoff and before each send. A revoked or exhausted goal stops the pending retry.
+Both streaming and non-streaming Codex calls mark the goal and model dispatch immediately before sending. A refused initial connection and its transport retries share one model round. Token accounting uses reported model usage. The provider checks the captured goal again after backoff and before each send. A revoked or exhausted goal stops the pending retry. An accepted Codex stream that stays silent for 45 seconds ends its round with an error. Its partial output and reported usage stay with that round.
 
 The acceptance plan for issue #608 covers recovery after an initial refusal, loss after the server receives the POST, interrupted output, Stop during backoff, and budget exhaustion. The provider loopback fixtures exercise these cases alongside the query receipt tests. Delivery is tracked in [issue #608](https://github.com/OpenCoven/coven-code/issues/608).
