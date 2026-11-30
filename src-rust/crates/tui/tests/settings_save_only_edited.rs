@@ -5,7 +5,7 @@
 //! home, shared home and project folder, because the settings files are found
 //! through process-wide environment.
 use claurst_core::config::{Config, Settings, Theme};
-use claurst_tui::settings_screen::{handle_settings_key, SettingsScreen};
+use claurst_tui::settings_screen::{handle_settings_key, render_settings_screen, SettingsScreen};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 const API_KEY: &str = "sk-cli-600-never-saved";
@@ -261,7 +261,86 @@ fn settings_save_only_edited_child() {
             assert_eq!(serde_json::to_value(&config).unwrap()[key], new);
         }
     }
+    check_failed_save_retry(&file, &mut config);
     println!("settings-save-only-edited-fixture-complete");
+}
+
+/// An invalid file can appear after the screen opens. A failed save should
+/// leave the session and the last saved value intact until Enter succeeds.
+fn check_failed_save_retry(file: &std::path::Path, config: &mut Config) {
+    let shows_retry = |screen: &SettingsScreen| {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| render_settings_screen(frame, screen, frame.area()))
+            .unwrap();
+        let drawn = terminal.backend().to_string().to_lowercase();
+        drawn.contains("not saved") && drawn.contains("retry")
+    };
+    let good = r#"{"showCwd":false,"config":{"max_tokens":1000},"unknown":{"keep":17}}"#;
+    std::fs::write(file, good).unwrap();
+    config.max_tokens = Some(1000);
+    let mut screen = SettingsScreen::new();
+    screen.open();
+    type_text(&mut screen, config, "max tokens");
+    press(&mut screen, config, KeyCode::Enter);
+    for _ in 0..4 {
+        press(&mut screen, config, KeyCode::Backspace);
+    }
+    type_text(&mut screen, config, "3333");
+    std::fs::write(file, "{").unwrap();
+    press(&mut screen, config, KeyCode::Enter);
+    assert_eq!(
+        config.max_tokens,
+        Some(1000),
+        "a failed save changed the session"
+    );
+    assert_eq!(screen.settings_snapshot.config.max_tokens, Some(1000));
+    assert!(shows_retry(&screen));
+    assert_eq!(screen.edit_value, "3333");
+    assert_eq!(screen.edit_field.as_deref(), Some("max_tokens"));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "{");
+
+    std::fs::write(file, good).unwrap();
+    press(&mut screen, config, KeyCode::Enter);
+    assert!(screen.edit_field.is_none());
+    assert_eq!(config.max_tokens, Some(3333));
+    assert!(!shows_retry(&screen));
+    let before_toggle = std::fs::read(file).unwrap();
+    press(&mut screen, config, KeyCode::Esc);
+    type_text(&mut screen, config, "show current directory");
+    std::fs::write(file, "{").unwrap();
+    press(&mut screen, config, KeyCode::Enter);
+    assert!(!screen.show_cwd);
+    assert!(!screen.settings_snapshot.show_cwd);
+    assert!(shows_retry(&screen));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "{");
+    std::fs::write(file, before_toggle).unwrap();
+    press(&mut screen, config, KeyCode::Enter);
+    assert!(screen.show_cwd);
+    assert!(!shows_retry(&screen));
+    let actual: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(
+        actual,
+        serde_json::json!({"showCwd":true,"config":{"max_tokens":3333},"unknown":{"keep":17}})
+    );
+
+    // A choice advances once on retry and continues its cycle after reopening.
+    std::fs::write(file, r#"{"config":{"output_format":"json"}}"#).unwrap();
+    screen.open();
+    type_text(&mut screen, config, "output format");
+    std::fs::write(file, "{").unwrap();
+    press(&mut screen, config, KeyCode::Enter);
+    assert_eq!(screen.output_format, "json");
+    assert!(shows_retry(&screen));
+    std::fs::write(file, r#"{"config":{"output_format":"json"}}"#).unwrap();
+    press(&mut screen, config, KeyCode::Enter);
+    assert_eq!(screen.output_format, "streamjson");
+    screen.open();
+    assert_eq!(screen.output_format, "streamjson");
+    type_text(&mut screen, config, "output format");
+    press(&mut screen, config, KeyCode::Enter);
+    assert_eq!(screen.output_format, "text");
 }
 
 #[test]

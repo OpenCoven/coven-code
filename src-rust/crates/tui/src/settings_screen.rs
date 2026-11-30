@@ -58,6 +58,9 @@ pub struct SettingsScreen {
     /// Pending changes (field_name → new_value string).
     pub pending_changes: HashMap<String, String>,
 
+    // Displayed until this edit succeeds or the user leaves it.
+    save_error: Option<String>,
+
     // ---- Real settings fields ----
     pub auto_compact: bool,
     pub notifications: bool,
@@ -91,6 +94,7 @@ impl SettingsScreen {
             edit_value: String::new(),
             settings_snapshot: settings_snapshot.clone(),
             pending_changes: HashMap::new(),
+            save_error: None,
             auto_compact: false,
             notifications: true,
             show_turn_duration: false,
@@ -140,7 +144,7 @@ impl SettingsScreen {
         self.output_format = match &self.settings_snapshot.config.output_format {
             claurst_core::config::OutputFormat::Text => "text".to_string(),
             claurst_core::config::OutputFormat::Json => "json".to_string(),
-            claurst_core::config::OutputFormat::StreamJson => "stream_json".to_string(),
+            claurst_core::config::OutputFormat::StreamJson => "streamjson".to_string(),
         };
         self.disable_claude_mds = self.settings_snapshot.config.disable_claude_mds;
         self.file_injection_enabled = self.settings_snapshot.config.file_injection_enabled;
@@ -156,6 +160,7 @@ impl SettingsScreen {
     pub fn open(&mut self) {
         self.settings_snapshot = Settings::load_sync().unwrap_or_default();
         self.pending_changes.clear();
+        self.save_error = None;
         self.edit_field = None;
         self.edit_value.clear();
         self.search_query.clear();
@@ -200,16 +205,17 @@ impl SettingsScreen {
         self.edit_value = current_value.to_string();
     }
 
-    /// Commit the current edit to pending_changes.
+    /// Stage the edit while keeping the draft available for a failed save.
     pub fn commit_edit(&mut self) {
-        if let Some(field) = self.edit_field.take() {
-            let value = std::mem::take(&mut self.edit_value);
-            self.pending_changes.insert(field, value);
+        if let Some(field) = &self.edit_field {
+            self.pending_changes
+                .insert(field.clone(), self.edit_value.clone());
         }
     }
 
     /// Discard the current edit.
     pub fn cancel_edit(&mut self) {
+        self.save_error = None;
         self.edit_field = None;
         self.edit_value.clear();
     }
@@ -221,17 +227,7 @@ impl SettingsScreen {
     /// settings. Only the edited fields go to the user's settings file.
     pub fn apply_and_save(&mut self, config: &mut Config) {
         let changes = std::mem::take(&mut self.pending_changes);
-        for (field, value) in &changes {
-            if apply_edit(config, field, value) {
-                match field.as_str() {
-                    "compact_threshold" => self.compact_threshold = value.clone(),
-                    "fileAutocompleteLimit" => self.file_autocomplete_limit = value.clone(),
-                    "fileInjectionMaxSize" => self.file_injection_max_size = value.clone(),
-                    _ => {}
-                }
-            }
-        }
-        self.save_edit(|settings| {
+        if self.save_edit(|settings| {
             for (field, value) in &changes {
                 match field.as_str() {
                     "fileAutocompleteLimit" => {
@@ -249,17 +245,56 @@ impl SettingsScreen {
                     }
                 }
             }
-        });
+        }) {
+            for (field, value) in &changes {
+                if apply_edit(config, field, value) {
+                    match field.as_str() {
+                        "compact_threshold" => self.compact_threshold = value.clone(),
+                        "fileAutocompleteLimit" => self.file_autocomplete_limit = value.clone(),
+                        "fileInjectionMaxSize" => self.file_injection_max_size = value.clone(),
+                        _ => {}
+                    }
+                }
+            }
+            self.cancel_edit();
+        }
+    }
+
+    fn save_choice(&mut self, persist: impl FnOnce(&mut Settings), show: impl FnOnce(&mut Self)) {
+        if self.save_edit(persist) {
+            show(self);
+        }
     }
 
     /// Make one edit to the user's settings file and leave the rest of it as
     /// it is on disk now, which may differ from when this screen opened. A
     /// file that cannot be read as settings is not written. The snapshot then
     /// holds what was saved, so the screen shows it.
-    fn save_edit(&mut self, edit: impl Fn(&mut Settings)) {
-        match Settings::save_screen_edit(&edit) {
-            Ok(saved) => self.settings_snapshot = saved,
-            Err(_) => edit(&mut self.settings_snapshot),
+    fn save_edit(&mut self, edit: impl FnOnce(&mut Settings)) -> bool {
+        match Settings::save_screen_edit(edit) {
+            Ok(saved) => {
+                self.settings_snapshot = saved;
+                self.save_error = None;
+                true
+            }
+            Err(error) => {
+                // A deserializer error may quote a setting's contents. Show its
+                // location without printing values from the user's file.
+                self.save_error = Some(
+                    if let Some(json) = error.downcast_ref::<serde_json::Error>() {
+                        format!(
+                            "Check settings.json at line {}, column {}.",
+                            json.line(),
+                            json.column()
+                        )
+                    } else if let Some(io) = error.downcast_ref::<std::io::Error>() {
+                        format!("Could not update settings.json ({})", io.kind())
+                    } else {
+                        "Could not update settings.json.".into()
+                    },
+                );
+                false
+            }
         }
     }
 }
@@ -618,7 +653,9 @@ pub fn render_settings_screen(frame: &mut Frame, screen: &SettingsScreen, area: 
     render_settings_list(frame, screen, content_area);
 
     // Description of selected entry
-    let desc_text = if let Some(entry) = filtered.get(screen.selected_idx) {
+    let desc_text = if let Some(error) = &screen.save_error {
+        error.clone()
+    } else if let Some(entry) = filtered.get(screen.selected_idx) {
         // For Output Style, show current selection and all available options with descriptions
         if entry.key == "output_style" {
             let mut lines = vec![entry.description.to_string(), String::new()];
@@ -655,7 +692,14 @@ pub fn render_settings_screen(frame: &mut Frame, screen: &SettingsScreen, area: 
     frame.render_widget(desc_para, description_area);
 
     // Footer
-    let footer = if screen.edit_field.is_some() {
+    let footer = if screen.save_error.is_some() {
+        Line::styled(
+            "Not saved. Enter to retry.",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if screen.edit_field.is_some() {
         Line::from(vec![
             Span::styled(
                 " Enter ",
@@ -824,6 +868,7 @@ pub fn handle_settings_key(
     match key.code {
         KeyCode::Enter => {
             toggle_or_cycle_current(screen, config);
+            return true;
         }
         KeyCode::Esc => {
             if !screen.search_query.is_empty() {
@@ -845,8 +890,10 @@ pub fn handle_settings_key(
         KeyCode::Char(c) => {
             screen.push_search_char(c);
         }
-        _ => {}
+        _ => return true,
     }
+    // Navigation dismisses the last save error.
+    screen.save_error = None;
     true
 }
 
@@ -858,66 +905,59 @@ fn toggle_or_cycle_current(screen: &mut SettingsScreen, config: &mut Config) {
             SettingKind::Bool => {
                 let new_value = entry.value != "true";
                 match entry.key {
-                    "auto_compact" => {
-                        screen.auto_compact = new_value;
-                        screen.save_edit(|s| s.auto_compact = new_value);
-                    }
-                    "notifications" => {
-                        screen.notifications = new_value;
-                        screen.save_edit(|s| s.notifications = new_value);
-                    }
-                    "show_turn_duration" => {
-                        screen.show_turn_duration = new_value;
-                        screen.save_edit(|s| s.show_turn_duration = new_value);
-                    }
-                    "reduce_motion" => {
-                        screen.reduce_motion = new_value;
-                        screen.save_edit(|s| s.reduce_motion = new_value);
-                    }
-                    "terminal_progress_bar" => {
-                        screen.terminal_progress_bar = new_value;
-                        screen.save_edit(|s| s.terminal_progress_bar = new_value);
-                    }
-                    "verbose" => {
-                        screen.verbose = new_value;
-                        screen.save_edit(|s| s.config.verbose = new_value);
-                    }
-                    "cursor_blink_enabled" => {
-                        screen.cursor_blink_enabled = new_value;
-                        screen.save_edit(|s| s.config.cursor_blink_enabled = new_value);
-                    }
-                    "auto_copy_enabled" => {
-                        screen.auto_copy_enabled = new_value;
-                        screen.save_edit(|s| s.auto_copy_on_highlight = new_value);
-                    }
+                    "auto_compact" => screen.save_choice(
+                        |s| s.auto_compact = new_value,
+                        |s| s.auto_compact = new_value,
+                    ),
+                    "notifications" => screen.save_choice(
+                        |s| s.notifications = new_value,
+                        |s| s.notifications = new_value,
+                    ),
+                    "show_turn_duration" => screen.save_choice(
+                        |s| s.show_turn_duration = new_value,
+                        |s| s.show_turn_duration = new_value,
+                    ),
+                    "reduce_motion" => screen.save_choice(
+                        |s| s.reduce_motion = new_value,
+                        |s| s.reduce_motion = new_value,
+                    ),
+                    "terminal_progress_bar" => screen.save_choice(
+                        |s| s.terminal_progress_bar = new_value,
+                        |s| s.terminal_progress_bar = new_value,
+                    ),
+                    "verbose" => screen
+                        .save_choice(|s| s.config.verbose = new_value, |s| s.verbose = new_value),
+                    "cursor_blink_enabled" => screen.save_choice(
+                        |s| s.config.cursor_blink_enabled = new_value,
+                        |s| s.cursor_blink_enabled = new_value,
+                    ),
+                    "auto_copy_enabled" => screen.save_choice(
+                        |s| s.auto_copy_on_highlight = new_value,
+                        |s| s.auto_copy_enabled = new_value,
+                    ),
                     "show_cwd" => {
-                        screen.show_cwd = new_value;
-                        screen.save_edit(|s| s.show_cwd = new_value);
+                        screen.save_choice(|s| s.show_cwd = new_value, |s| s.show_cwd = new_value)
                     }
-                    "show_git_branch" => {
-                        screen.show_git_branch = new_value;
-                        screen.save_edit(|s| s.show_git_branch = new_value);
-                    }
-                    "auto_commits" => {
-                        screen.auto_commits = new_value;
-                        screen.save_edit(|s| {
-                            s.config.auto_commits = if new_value { Some(true) } else { None }
-                        });
-                    }
-                    "disable_claude_mds" => {
-                        screen.disable_claude_mds = new_value;
-                        screen.save_edit(|s| s.config.disable_claude_mds = new_value);
-                    }
-                    "fileInjectionEnabled" => {
-                        screen.file_injection_enabled = new_value;
-                        screen.save_edit(|s| s.config.file_injection_enabled = new_value);
-                    }
-                    "fileAutocompleteShowHiddenFiles" => {
-                        screen.file_autocomplete_show_hidden_files = new_value;
-                        screen.save_edit(|s| {
-                            s.config.file_autocomplete_show_hidden_files = new_value
-                        });
-                    }
+                    "show_git_branch" => screen.save_choice(
+                        |s| s.show_git_branch = new_value,
+                        |s| s.show_git_branch = new_value,
+                    ),
+                    "auto_commits" => screen.save_choice(
+                        |s| s.config.auto_commits = new_value.then_some(true),
+                        |s| s.auto_commits = new_value,
+                    ),
+                    "disable_claude_mds" => screen.save_choice(
+                        |s| s.config.disable_claude_mds = new_value,
+                        |s| s.disable_claude_mds = new_value,
+                    ),
+                    "fileInjectionEnabled" => screen.save_choice(
+                        |s| s.config.file_injection_enabled = new_value,
+                        |s| s.file_injection_enabled = new_value,
+                    ),
+                    "fileAutocompleteShowHiddenFiles" => screen.save_choice(
+                        |s| s.config.file_autocomplete_show_hidden_files = new_value,
+                        |s| s.file_autocomplete_show_hidden_files = new_value,
+                    ),
                     _ => {}
                 }
             }
@@ -927,21 +967,23 @@ fn toggle_or_cycle_current(screen: &mut SettingsScreen, config: &mut Config) {
                 let new_value = options[next_idx];
 
                 match entry.key {
-                    "output_style" => {
-                        screen.output_style = new_value.to_string();
-                        config.output_style = Some(new_value.to_string());
-                        screen.save_edit(|s| s.config.output_style = Some(new_value.to_string()));
-                    }
-                    "output_format" => {
-                        screen.output_format = new_value.to_string();
-                        screen.save_edit(|s| {
+                    "output_style" => screen.save_choice(
+                        |s| s.config.output_style = Some(new_value.to_string()),
+                        |screen| {
+                            screen.output_style = new_value.to_string();
+                            config.output_style = Some(new_value.to_string());
+                        },
+                    ),
+                    "output_format" => screen.save_choice(
+                        |s| {
                             s.config.output_format = match new_value {
                                 "json" => claurst_core::config::OutputFormat::Json,
-                                "stream_json" => claurst_core::config::OutputFormat::StreamJson,
+                                "streamjson" => claurst_core::config::OutputFormat::StreamJson,
                                 _ => claurst_core::config::OutputFormat::Text,
                             }
-                        });
-                    }
+                        },
+                        |screen| screen.output_format = new_value.to_string(),
+                    ),
                     _ => {}
                 }
             }
