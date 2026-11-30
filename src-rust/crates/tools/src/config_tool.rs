@@ -1,10 +1,11 @@
 // ConfigTool: get or set Coven Code configuration settings at runtime.
 //
 // Reads from and persists to ~/.coven-code/settings.json.
-// Supported settings: model, max_tokens, verbose, permission_mode.
+// Writes share one permission decision and one field-preserving save path.
 
 use crate::{PermissionLevel, Tool, ToolContext, ToolResult};
 use async_trait::async_trait;
+use claurst_core::config::{PermissionMode, Settings};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -14,6 +15,62 @@ pub struct ConfigTool;
 struct ConfigInput {
     setting: String,
     value: Option<Value>,
+}
+
+enum ConfigEdit<'a> {
+    Model(&'a str),
+    MaxTokens(u32),
+    Verbose(bool),
+    PermissionMode(PermissionMode),
+    AutoCompact(bool),
+}
+
+impl<'a> ConfigEdit<'a> {
+    fn parse(key: &str, value: &'a Value) -> Result<Self, String> {
+        match key {
+            "model" => value
+                .as_str()
+                .map(Self::Model)
+                .ok_or_else(|| "'model' must be a string".into()),
+            "max_tokens" => value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .map(Self::MaxTokens)
+                .ok_or_else(|| "'max_tokens' must be an unsigned 32-bit integer".into()),
+            "verbose" => value
+                .as_bool()
+                .map(Self::Verbose)
+                .ok_or_else(|| "'verbose' must be true or false".into()),
+            "auto_compact" => value
+                .as_bool()
+                .map(Self::AutoCompact)
+                .ok_or_else(|| "'auto_compact' must be true or false".into()),
+            "permission_mode" => {
+                let mode = match value.as_str() {
+                    Some("default") => PermissionMode::Default,
+                    Some("accept_edits" | "acceptEdits") => PermissionMode::AcceptEdits,
+                    Some("bypass_permissions" | "bypassPermissions") => PermissionMode::BypassPermissions,
+                    Some("plan") => PermissionMode::Plan,
+                    Some(other) => return Err(format!("Unknown permission_mode '{other}'. Use: default | accept_edits | bypass_permissions | plan")),
+                    None => return Err("'permission_mode' must be a string".into()),
+                };
+                Ok(Self::PermissionMode(mode))
+            }
+            _ => Err(format!(
+                "Unknown setting '{key}'. Use setting='list' to see all supported settings."
+            )),
+        }
+    }
+
+    fn apply(self, settings: &mut Settings) {
+        match self {
+            Self::Model(model) => settings.config.model = Some(model.to_owned()),
+            Self::MaxTokens(limit) => settings.config.max_tokens = Some(limit),
+            Self::Verbose(enabled) => settings.config.verbose = enabled,
+            Self::PermissionMode(mode) => settings.config.permission_mode = mode,
+            Self::AutoCompact(enabled) => settings.config.auto_compact = enabled,
+        }
+    }
 }
 
 static SUPPORTED_SETTINGS: &[(&str, &str)] = &[
@@ -79,153 +136,55 @@ impl Tool for ConfigTool {
             return ToolResult::success(format!("Supported settings:\n{}", lines.join("\n")));
         }
 
-        // Load current settings
-        let mut settings = match claurst_core::config::Settings::load().await {
-            Ok(s) => s,
-            Err(e) => return ToolResult::error(format!("Failed to load settings: {}", e)),
-        };
+        if let Some(value) = params.value {
+            let edit = match ConfigEdit::parse(key, &value) {
+                Ok(edit) => edit,
+                Err(error) => return ToolResult::error(error),
+            };
+            let assignment = format!("{key} = {value}");
+            if let Err(error) = ctx.check_permission(
+                self.name(),
+                &format!("Set global setting {assignment}"),
+                false,
+            ) {
+                return ToolResult::error(error.to_string());
+            }
+            // Approval can wait while someone else edits the settings file.
+            return match Settings::save_screen_edit(|saved| edit.apply(saved)) {
+                Ok(_) => ToolResult::success(assignment),
+                Err(error) => ToolResult::error(format!("Failed to save settings: {error}")),
+            };
+        }
 
-        if let Some(new_value) = params.value {
-            // SET operation
-            match key {
-                "model" => {
-                    let s = match new_value.as_str() {
-                        Some(s) => s.to_string(),
-                        None => return ToolResult::error("'model' must be a string".to_string()),
-                    };
-                    settings.config.model = Some(s.clone());
-                    if let Err(e) = settings.save().await {
-                        return ToolResult::error(format!("Failed to save settings: {}", e));
-                    }
-                    ToolResult::success(format!("model = \"{}\"", s))
-                }
-                "max_tokens" => {
-                    let n = match new_value.as_u64() {
-                        Some(n) => n as u32,
-                        None => {
-                            return ToolResult::error(
-                                "'max_tokens' must be a positive integer".to_string(),
-                            )
-                        }
-                    };
-                    settings.config.max_tokens = Some(n);
-                    if let Err(e) = settings.save().await {
-                        return ToolResult::error(format!("Failed to save settings: {}", e));
-                    }
-                    ToolResult::success(format!("max_tokens = {}", n))
-                }
-                "verbose" => {
-                    let b = match new_value.as_bool() {
-                        Some(b) => b,
-                        None => {
-                            return ToolResult::error("'verbose' must be true or false".to_string())
-                        }
-                    };
-                    settings.config.verbose = b;
-                    if let Err(e) = settings.save().await {
-                        return ToolResult::error(format!("Failed to save settings: {}", e));
-                    }
-                    ToolResult::success(format!("verbose = {}", b))
-                }
-                "auto_compact" => {
-                    let b = match new_value.as_bool() {
-                        Some(b) => b,
-                        None => {
-                            return ToolResult::error(
-                                "'auto_compact' must be true or false".to_string(),
-                            )
-                        }
-                    };
-                    settings.config.auto_compact = b;
-                    if let Err(e) = settings.save().await {
-                        return ToolResult::error(format!("Failed to save settings: {}", e));
-                    }
-                    ToolResult::success(format!("auto_compact = {}", b))
-                }
-                "permission_mode" => {
-                    use claurst_core::config::PermissionMode;
-                    let s = match new_value.as_str() {
-                        Some(s) => s,
-                        None => {
-                            return ToolResult::error(
-                                "'permission_mode' must be a string".to_string(),
-                            )
-                        }
-                    };
-                    let mode = match s {
-                        "default" => PermissionMode::Default,
-                        "accept_edits" | "acceptEdits" => PermissionMode::AcceptEdits,
-                        "bypass_permissions" | "bypassPermissions" => {
-                            PermissionMode::BypassPermissions
-                        }
-                        "plan" => PermissionMode::Plan,
-                        _ => {
-                            return ToolResult::error(format!(
-                                "Unknown permission_mode '{}'. Use: default | accept_edits | bypass_permissions | plan",
-                                s
-                            ))
-                        }
-                    };
-                    // An interactive session starts in the saved mode, so
-                    // changing it decides how later sessions approve tools.
-                    // That needs the same approval as any other write.
-                    if let Err(e) = ctx.check_permission(
-                        self.name(),
-                        &format!("Set the saved permission mode to {s}"),
-                        false,
-                    ) {
-                        return ToolResult::error(e.to_string());
-                    }
-                    // The approval can wait on the user for any length of
-                    // time, and "always allow" saves a rule while it does:
-                    // change the file as it is now, not as it was before.
-                    settings = match claurst_core::config::Settings::load().await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            return ToolResult::error(format!("Failed to load settings: {}", e))
-                        }
-                    };
-                    settings.config.permission_mode = mode;
-                    if let Err(e) = settings.save().await {
-                        return ToolResult::error(format!("Failed to save settings: {}", e));
-                    }
-                    ToolResult::success(format!("permission_mode = \"{}\"", s))
-                }
-                _ => ToolResult::error(format!(
-                    "Unknown setting '{}'. Use setting='list' to see all supported settings.",
-                    key
-                )),
+        let settings = match Settings::load().await {
+            Ok(settings) => settings,
+            Err(error) => return ToolResult::error(format!("Failed to load settings: {error}")),
+        };
+        match key {
+            "model" => {
+                ToolResult::success(format!("model = \"{}\"", settings.config.effective_model()))
             }
-        } else {
-            // GET operation
-            match key {
-                "model" => ToolResult::success(format!(
-                    "model = \"{}\"",
-                    settings.config.effective_model()
-                )),
-                "max_tokens" => ToolResult::success(format!(
-                    "max_tokens = {}",
-                    settings.config.effective_max_tokens()
-                )),
-                "verbose" => ToolResult::success(format!("verbose = {}", settings.config.verbose)),
-                "auto_compact" => {
-                    ToolResult::success(format!("auto_compact = {}", settings.config.auto_compact))
-                }
-                "permission_mode" => ToolResult::success(format!(
-                    "permission_mode = \"{}\"",
-                    permission_mode_str(&settings.config.permission_mode)
-                )),
-                _ => ToolResult::error(format!(
-                    "Unknown setting '{}'. Use setting='list' to see all supported settings.",
-                    key
-                )),
+            "max_tokens" => ToolResult::success(format!(
+                "max_tokens = {}",
+                settings.config.effective_max_tokens()
+            )),
+            "verbose" => ToolResult::success(format!("verbose = {}", settings.config.verbose)),
+            "auto_compact" => {
+                ToolResult::success(format!("auto_compact = {}", settings.config.auto_compact))
             }
+            "permission_mode" => ToolResult::success(format!(
+                "permission_mode = \"{}\"",
+                permission_mode_str(&settings.config.permission_mode)
+            )),
+            _ => ToolResult::error(format!(
+                "Unknown setting '{}'. Use setting='list' to see all supported settings.",
+                key
+            )),
         }
     }
 }
 
-fn permission_mode_str(mode: &claurst_core::config::PermissionMode) -> &'static str {
-    use claurst_core::config::PermissionMode;
+fn permission_mode_str(mode: &PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Default => "default",
         PermissionMode::AcceptEdits => "accept_edits",

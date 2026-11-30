@@ -390,11 +390,11 @@ coven-code --permission-mode bypass-permissions "..."
    output format) ignore the saved mode: without the flag they run in
    `default`.
 
-A value that is not one of the four modes counts as `default`; in engine-global
-settings it also makes the whole file invalid, so its other settings are not
-loaded. Changing the saved mode with the `Config` tool needs the same approval
-as any other write; a session in `bypassPermissions` gives it without asking.
-The settings screen never saves the session's mode.
+An unrecognized permission mode counts as `default`. In engine-global settings it makes the settings file invalid. The settings screen never saves the session's mode.
+
+The model-facing `Config` tool reads settings without prompting. A write to `model`, `max_tokens`, `verbose`, `auto_compact`, or `permission_mode` asks the session's permission handler to authorize the named key and value. In the CLI, an applicable allow rule or explicit bypass can authorize the write. With the default rules, Plan refuses it and headless mode refuses writes that need a prompt. ACP sends the decision to the connected client. Rejecting or cancelling a pending request leaves the settings file untouched.
+
+After approval, the tool reloads the engine-global file and updates only the requested field. Other edits made while approval was pending survive, including unknown keys. With no explicit provider configured, a saved provider-qualified model such as `codex/gpt-5.4` selects that provider in a fresh process.
 
 `/config import` reloads your engine-global settings into the open session
 under the same rule. A mode chosen at launch (`--permission-mode` or
