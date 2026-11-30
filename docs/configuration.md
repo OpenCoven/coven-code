@@ -17,6 +17,12 @@ Shared `<coven-home>/settings.json` supplies only `model`, `theme`, and
 Command-line overrides apply after settings loading. Which starts use the
 saved permission mode is described under [Permission Modes](#permission-modes).
 
+### Saving an interactive setting
+
+In Classic and Next, saving a field in `/settings` updates that field in the engine-global file. Session-only credentials, CLI overrides, and values inherited from other settings layers stay in the running session.
+
+A failed `/settings` save displays **Not saved. Enter to retry.** A text edit stays open with your input intact. A toggle or choice keeps its last saved value. Correct the JSON in the engine-global `settings.json`, or restore access to read the file and write in its directory, then press Enter on the same setting. The retry reads the current file and applies only your edit.
+
 ### Per-project settings
 
 Coven Code walks from the current directory toward its ancestors, checking

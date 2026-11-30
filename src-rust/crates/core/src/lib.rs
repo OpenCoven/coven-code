@@ -1928,6 +1928,45 @@ pub mod config {
         Ok(())
     }
 
+    // A non-default top-level limit overrides its nested counterpart. When
+    // resetting that override to its default, the nested value becomes active.
+    fn set_file_limit(top: &mut usize, nested: &mut usize, default: usize, value: usize) {
+        if *top != default {
+            *top = value;
+            if value != default {
+                return;
+            }
+        }
+        *nested = value;
+    }
+
+    fn patch_changed_fields(
+        document: &mut serde_json::Value,
+        before: &serde_json::Value,
+        after: serde_json::Value,
+    ) {
+        use serde_json::Value;
+        match (before, after) {
+            (Value::Object(old), Value::Object(new)) => {
+                if let Some(object) = document.as_object_mut() {
+                    for key in old.keys().filter(|key| !new.contains_key(*key)) {
+                        object.remove(key);
+                    }
+                }
+                for (key, value) in new {
+                    if old.get(&key) != Some(&value) {
+                        patch_changed_fields(
+                            &mut document[&key],
+                            old.get(&key).unwrap_or(&Value::Null),
+                            value,
+                        );
+                    }
+                }
+            }
+            (_, new) => *document = new,
+        }
+    }
+
     // Existing settings are staged beside the resolved target. Missing targets
     // retain direct creation, including through dangling symlinks.
     fn prepare_settings_save(
@@ -2033,6 +2072,51 @@ pub mod config {
                 staged.persist(target).map_err(|error| error.error)?;
             }
             Ok(())
+        }
+
+        pub fn set_file_autocomplete_limit(&mut self, value: usize) {
+            set_file_limit(
+                &mut self.file_autocomplete_limit,
+                &mut self.config.file_autocomplete_limit,
+                default_file_autocomplete_limit(),
+                value,
+            );
+        }
+
+        pub fn set_file_injection_max_size(&mut self, value: usize) {
+            set_file_limit(
+                &mut self.file_injection_max_size,
+                &mut self.config.file_injection_max_size,
+                default_file_injection_max_size(),
+                value,
+            );
+        }
+
+        /// Apply an interactive edit to the latest user file. Patch only fields
+        /// changed by the typed edit, keeping omitted defaults and unknown keys.
+        pub fn save_screen_edit(edit: impl FnOnce(&mut Self)) -> anyhow::Result<Self> {
+            let path = Self::global_settings_path();
+            let content = match std::fs::read_to_string(&path) {
+                Ok(content) => content,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}".into(),
+                Err(error) => return Err(error.into()),
+            };
+            let mut saved: Self = serde_json::from_str(&content)?;
+            let mut document: serde_json::Value = serde_json::from_str(&content)?;
+            let before = serde_json::to_value(&saved)?;
+            edit(&mut saved);
+            let after = serde_json::to_value(&saved)?;
+            if before != after {
+                patch_changed_fields(&mut document, &before, after);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let bytes = serde_json::to_vec_pretty(&document)?;
+                if let Some((staged, target)) = prepare_settings_save(&path, &bytes)? {
+                    staged.persist(target).map_err(|error| error.error)?;
+                }
+            }
+            Ok(saved)
         }
 
         /// Write appearance edits to the user's settings file and change
