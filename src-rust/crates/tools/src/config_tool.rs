@@ -6,8 +6,10 @@
 use crate::{PermissionLevel, Tool, ToolContext, ToolResult};
 use async_trait::async_trait;
 use claurst_core::config::{PermissionMode, Settings};
+use claurst_core::permissions::PermissionManager;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::MutexGuard;
 
 pub struct ConfigTool;
 
@@ -71,6 +73,30 @@ impl<'a> ConfigEdit<'a> {
             Self::AutoCompact(enabled) => settings.config.auto_compact = enabled,
         }
     }
+}
+
+// The shared manager tracks live mode switches. Keep the final guard through
+// publication so a switch to Plan and a global write have a definite order.
+fn config_write_guard(
+    ctx: &ToolContext,
+) -> Result<Option<MutexGuard<'_, PermissionManager>>, &'static str> {
+    let manager = ctx
+        .permission_manager
+        .as_ref()
+        .map(|manager| manager.lock())
+        .transpose()
+        .map_err(|_| "Permission denied: cannot read the current permission mode")?;
+    let plan = match &manager {
+        Some(manager) => manager.mode == PermissionMode::Plan,
+        None => {
+            ctx.permission_mode == PermissionMode::Plan
+                || ctx.config.permission_mode == PermissionMode::Plan
+        }
+    };
+    if plan {
+        return Err("Permission denied: Plan mode cannot change global settings");
+    }
+    Ok(manager)
 }
 
 static SUPPORTED_SETTINGS: &[(&str, &str)] = &[
@@ -141,6 +167,9 @@ impl Tool for ConfigTool {
                 Ok(edit) => edit,
                 Err(error) => return ToolResult::error(error),
             };
+            if let Err(reason) = config_write_guard(ctx) {
+                return ToolResult::error(reason);
+            }
             let assignment = format!("{key} = {value}");
             if let Err(error) = ctx.check_permission(
                 self.name(),
@@ -149,7 +178,11 @@ impl Tool for ConfigTool {
             ) {
                 return ToolResult::error(error.to_string());
             }
-            // Approval can wait while someone else edits the settings file.
+            // The mode and the file may both have changed during approval.
+            let _mode = match config_write_guard(ctx) {
+                Ok(guard) => guard,
+                Err(reason) => return ToolResult::error(reason),
+            };
             return match Settings::save_screen_edit(|saved| edit.apply(saved)) {
                 Ok(_) => ToolResult::success(assignment),
                 Err(error) => ToolResult::error(format!("Failed to save settings: {error}")),

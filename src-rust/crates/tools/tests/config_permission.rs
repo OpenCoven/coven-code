@@ -106,6 +106,19 @@ impl PermissionHandler for SavesWhileAsked {
     }
 }
 
+struct EnterPlanWhileAsked(Arc<std::sync::Mutex<PermissionManager>>);
+
+impl PermissionHandler for EnterPlanWhileAsked {
+    fn check_permission(&self, request: &PermissionRequest) -> PermissionDecision {
+        self.request_permission(request)
+    }
+
+    fn request_permission(&self, _: &PermissionRequest) -> PermissionDecision {
+        self.0.lock().unwrap().mode = PermissionMode::Plan;
+        PermissionDecision::Allow
+    }
+}
+
 fn assignments() -> [(&'static str, Value); 5] {
     [
         ("model", json!("codex/fixture")),
@@ -178,6 +191,37 @@ async fn config_permission_child() {
                 overflow.content
             );
         }
+        "plan" => {
+            // Simulate a saved allow rule in a CLI that switched to Plan after startup.
+            let mut ctx = headless_context(PermissionMode::Default, &home);
+            let rules = br#"{ "permissionRules": [{ "tool_name": "Config", "action": "Allow" }] }"#;
+            std::fs::write(&path, rules).unwrap();
+            let manager = ctx.permission_manager.as_ref().unwrap().clone();
+            *manager.lock().unwrap() =
+                PermissionManager::new(PermissionMode::Plan, &Settings::load_sync().unwrap());
+            for (key, value) in assignments() {
+                let result = tool
+                    .execute(json!({"setting":key, "value":value}), &ctx)
+                    .await;
+                assert!(
+                    result.is_error && result.content.contains("Plan mode"),
+                    "{key}: {}",
+                    result.content
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), rules);
+            }
+            manager.lock().unwrap().mode = PermissionMode::Default;
+            ctx.permission_handler = Arc::new(EnterPlanWhileAsked(manager));
+            let result = tool
+                .execute(json!({"setting":"verbose","value":true}), &ctx)
+                .await;
+            assert!(
+                result.is_error && result.content.contains("Plan mode"),
+                "{}",
+                result.content
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), rules);
+        }
         "approved" => {
             let ctx = headless_context(PermissionMode::BypassPermissions, &home);
             let result = tool
@@ -230,4 +274,9 @@ fn an_approved_change_to_the_saved_permission_mode_is_saved() {
 #[test]
 fn an_approved_change_keeps_what_was_saved_while_it_waited_for_approval() {
     run_case("saved-during-approval");
+}
+
+#[test]
+fn plan_refuses_saved_and_pending_config_approvals() {
+    run_case("plan");
 }
