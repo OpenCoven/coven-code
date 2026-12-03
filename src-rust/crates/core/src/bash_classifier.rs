@@ -271,6 +271,10 @@ impl Classifier {
             ast::CompoundCommand::Arithmetic(expr) => {
                 self.word(&expr.expr.value, false, next);
             }
+            ast::CompoundCommand::ExtendedTest(test) => {
+                self.raise(BashRiskLevel::Low);
+                self.test_expr(&test.expr, depth);
+            }
             ast::CompoundCommand::ArithmeticForClause(clause) => {
                 for expr in [&clause.initializer, &clause.condition, &clause.updater]
                     .into_iter()
