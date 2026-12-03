@@ -19,7 +19,7 @@ use crate::provider_types::{
 // ModelInfo
 // ---------------------------------------------------------------------------
 
-/// Static metadata about a model available through a provider.
+/// Metadata about a model advertised by a provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
     /// The model's unique identifier (e.g. `"claude-opus-4-5"`).
@@ -31,10 +31,10 @@ pub struct ModelInfo {
     /// Human-readable display name (e.g. `"Claude Opus 4.5"`).
     pub name: String,
 
-    /// Total context window size in tokens.
+    /// Context window in tokens, or zero if the transport did not report it.
     pub context_window: u32,
 
-    /// Maximum number of tokens the model can emit in a single response.
+    /// Maximum output tokens, or zero if the transport did not report it.
     pub max_output_tokens: u32,
 }
 
@@ -104,8 +104,9 @@ pub trait LlmProvider: Send + Sync {
 
     /// Return the list of models available through this provider.
     ///
-    /// Implementations may make a network call (e.g. `GET /v1/models`) or
-    /// return a hard-coded list for providers that do not expose a models API.
+    /// Built-in transports query the selected account. A successful empty list
+    /// means the transport advertised no selectable models. Unavailable or
+    /// unsupported discovery returns an error so callers can label fallbacks.
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError>;
 
     /// Check whether the provider is authenticated and reachable.

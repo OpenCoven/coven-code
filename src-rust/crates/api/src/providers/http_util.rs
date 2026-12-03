@@ -37,6 +37,37 @@ pub fn build_default_http_client(
         })
 }
 
+/// Read a catalog without retaining provider-supplied bodies or URLs in errors.
+/// Codex catalogs can include a complete instruction template for each model.
+pub(crate) async fn read_model_catalog<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> anyhow::Result<T> {
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+    let mut response = request
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("could not reach the models endpoint"))?;
+    anyhow::ensure!(
+        response.status().is_success(),
+        "models endpoint returned HTTP {}",
+        response.status().as_u16()
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| anyhow::anyhow!("could not read the models response"))?
+    {
+        anyhow::ensure!(
+            chunk.len() <= MAX_BYTES - bytes.len(),
+            "models response is too large"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid models response"))
+}
+
 /// An error followed by each cause under it, joined with ": ".
 ///
 /// `reqwest::Error`'s `Display` stops at "error sending request for url
@@ -56,6 +87,31 @@ pub fn error_with_causes(error: &(dyn std::error::Error + 'static)) -> String {
         source = cause.source();
     }
     text
+}
+
+/// Serve canned HTTP responses and return the actual request headers to a test.
+#[cfg(test)]
+pub(crate) async fn catalog_fixture(
+    responses: Vec<(u16, &'static str)>,
+) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for (status, body) in responses {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert_ne!(stream.read_line(&mut request).await.unwrap(), 0);
+            }
+            requests.push(request);
+            stream.get_mut().write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+        requests
+    });
+    (base, task)
 }
 
 #[cfg(test)]

@@ -272,66 +272,46 @@ fn model_entry(id: &str, name: &str, desc: &str) -> ModelEntry {
     }
 }
 
-/// Get models for a provider from the model registry (models.dev data).
-///
-/// Builds picker entries from the bundled / network-refreshed registry.
-/// The registry is always populated (the embedded models.dev snapshot
-/// contains ~118 providers / ~4500 models), so the only time the result
-/// is empty is when the caller passed a truly unknown provider id — in
-/// which case we synthesize a single `"default"` placeholder so the
-/// picker isn't blank.
+/// Format a single transport's account inventory or labeled public fallback.
 pub fn models_for_provider_from_registry(
     provider_id: &str,
     registry: &claurst_api::ModelRegistry,
+    live: Option<Vec<claurst_api::ModelInfo>>,
+    config: &claurst_core::config::Config,
 ) -> Vec<ModelEntry> {
-    // Codex (ChatGPT-authenticated OpenAI) is not in the models.dev catalog —
-    // serve the curated CODEX_MODELS list so the picker isn't empty. Accepts
-    // the legacy "openai-codex" alias as well as the canonical id.
-    if claurst_api::registry::canonical_provider_id(provider_id) == "codex" {
-        return codex_provider_models();
-    }
-
-    let mut entries = registry.list_visible_by_provider(provider_id);
-
-    // Fall back to all entries (including alpha/deprecated) if the visible
-    // filter wiped the list — better to show something than nothing.
-    if entries.is_empty() {
-        entries = registry.list_by_provider(provider_id);
-    }
-
-    if entries.is_empty() {
-        // Truly unknown provider — keep the picker non-empty so /model still
-        // works against e.g. self-hosted endpoints.
+    let provider = claurst_api::registry::canonical_provider_id(provider_id);
+    let unknown = live.is_none()
+        && registry.provider(provider).is_none()
+        && !matches!(provider, "anthropic" | "codex" | "antigravity");
+    if unknown && config.allows_provider_model(provider, Some("default")) {
         return vec![model_entry(
             "default",
             "Default model",
-            "no catalog entry for this provider",
+            "Account access unverified",
         )];
     }
-
-    // Sort: most recently released first, then alphabetical by id.
-    entries.sort_by(|a, b| {
-        let rd_a = a.release_date.as_deref().unwrap_or("");
-        let rd_b = b.release_date.as_deref().unwrap_or("");
-        rd_b.cmp(rd_a).then_with(|| (*a.info.id).cmp(&*b.info.id))
-    });
-
-    entries
-        .iter()
-        .map(|e| {
-            let cost_str = match (e.cost_input, e.cost_output) {
-                (Some(ci), Some(co)) => format!(
-                    "{} | ${:.2}/${:.2} per M",
-                    format_context_window(e.info.context_window),
-                    ci,
-                    co
-                ),
-                _ => format_context_window(e.info.context_window),
-            };
+    registry
+        .inventory(provider, live, config)
+        .into_iter()
+        .map(|row| {
+            let model = row.model;
+            let mut details = vec![if row.availability
+                == claurst_api::model_inventory::Availability::Account
+            {
+                "Available to account".to_owned()
+            } else {
+                "Account access unverified".to_owned()
+            }];
+            if model.info.context_window > 0 {
+                details.push(format_context_window(model.info.context_window));
+            }
+            if let (Some(input), Some(output)) = (model.cost_input, model.cost_output) {
+                details.push(format!("${input:.2}/${output:.2} per M"));
+            }
             ModelEntry {
-                id: e.info.id.to_string(),
-                display_name: e.info.name.clone(),
-                description: cost_str,
+                id: model.info.id.to_string(),
+                display_name: model.info.name,
+                description: details.join(" | "),
                 is_current: false,
             }
         })
@@ -357,31 +337,6 @@ pub fn default_model_for_provider(
     } else {
         format!("{}/default", provider_id)
     }
-}
-
-/// Curated Codex (ChatGPT-authenticated OpenAI) model list used by
-/// `models_for_provider_from_registry` because models.dev does not catalog
-/// these endpoints.
-fn codex_provider_models() -> Vec<ModelEntry> {
-    claurst_core::codex_oauth::CODEX_MODELS
-        .iter()
-        .map(|(id, name)| {
-            let ctx = match *id {
-                "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => "372K ctx",
-                "gpt-5.5" | "gpt-5.4" => "1M ctx",
-                "gpt-5.4-mini" | "gpt-5.3-codex" | "gpt-5.2" | "gpt-5.2-codex"
-                | "gpt-5.1-codex" | "gpt-5.1-codex-mini" | "gpt-5.1-codex-max" => "400K ctx",
-                "gpt-5.3-codex-spark" => "128K ctx",
-                _ => "128K ctx",
-            };
-            ModelEntry {
-                id: id.to_string(),
-                display_name: name.to_string(),
-                description: format!("{} | ChatGPT-authenticated", ctx),
-                is_current: false,
-            }
-        })
-        .collect()
 }
 
 /// State for the /model picker overlay.
@@ -600,14 +555,19 @@ impl ModelPickerState {
     /// Called by the app event loop when the background fetch completes.
     /// Resets `loading_models` and sets `models_loaded`.
     pub fn set_models(&mut self, entries: Vec<ModelEntry>) {
+        let selected = self
+            .filtered_models()
+            .get(self.selected_idx)
+            .map(|m| m.id.clone());
         self.models = entries;
         self.loading_models = false;
         self.models_loaded = true;
-        // Keep selected_idx in bounds.
-        let count = self.filtered_models().len();
-        if count > 0 && self.selected_idx >= count {
-            self.selected_idx = count - 1;
-        }
+        let visible = self.filtered_models();
+        self.selected_idx = visible
+            .iter()
+            .position(|m| Some(&m.id) == selected.as_ref())
+            .or_else(|| visible.iter().position(|m| m.is_current))
+            .unwrap_or(0);
     }
 
     /// Fetch the list of available models from the Anthropic API and convert
@@ -1315,7 +1275,8 @@ mod tests {
     #[test]
     fn models_for_provider_anthropic() {
         let registry = claurst_api::ModelRegistry::new();
-        let models = models_for_provider_from_registry("anthropic", &registry);
+        let models =
+            models_for_provider_from_registry("anthropic", &registry, None, &Default::default());
         assert!(!models.is_empty(), "anthropic must yield models");
         assert!(
             models.iter().any(|m| m.id.starts_with("claude")),
@@ -1326,7 +1287,8 @@ mod tests {
     #[test]
     fn models_for_provider_codex() {
         let registry = claurst_api::ModelRegistry::new();
-        let models = models_for_provider_from_registry("codex", &registry);
+        let models =
+            models_for_provider_from_registry("codex", &registry, None, &Default::default());
         assert!(!models.is_empty());
         // Must NOT contain Claude models
         assert!(!models.iter().any(|m| m.id.contains("claude")));
@@ -1343,7 +1305,8 @@ mod tests {
         // resolve to the same curated list as the canonical "codex" id —
         // a connected provider must never present an empty /model picker.
         let registry = claurst_api::ModelRegistry::new();
-        let models = models_for_provider_from_registry("openai-codex", &registry);
+        let models =
+            models_for_provider_from_registry("openai-codex", &registry, None, &Default::default());
         assert!(!models.is_empty());
         assert!(
             models.iter().any(|m| m.id == "gpt-5.6-sol"),
@@ -1355,7 +1318,12 @@ mod tests {
     #[test]
     fn models_for_provider_unknown_returns_default() {
         let registry = claurst_api::ModelRegistry::new();
-        let models = models_for_provider_from_registry("some-unknown-provider", &registry);
+        let models = models_for_provider_from_registry(
+            "some-unknown-provider",
+            &registry,
+            None,
+            &Default::default(),
+        );
         assert!(!models.is_empty());
         assert_eq!(models[0].id, "default");
     }
@@ -1394,10 +1362,23 @@ mod tests {
 
     // 18. set_models replaces the model list.
     #[test]
+    fn live_inventory_preserves_the_highlighted_id_across_reordering() {
+        let mut picker = ModelPickerState::new();
+        picker.set_models(vec![model_entry("a", "A", ""), model_entry("b", "B", "")]);
+        picker.selected_idx = 1;
+        picker.set_models(vec![model_entry("b", "B", ""), model_entry("a", "A", "")]);
+        assert_eq!(picker.selected_idx, 0);
+        picker.set_models(Vec::new());
+        assert!(picker.filtered_models().is_empty());
+        assert_eq!(picker.selected_idx, 0);
+    }
+
+    #[test]
     fn set_models_replaces_list() {
         let registry = claurst_api::ModelRegistry::new();
         let mut p = ModelPickerState::new();
-        let openai_models = models_for_provider_from_registry("openai", &registry);
+        let openai_models =
+            models_for_provider_from_registry("openai", &registry, None, &Default::default());
         p.set_models(openai_models);
         let ids: Vec<&str> = p.models.iter().map(|m| m.id.as_str()).collect();
         assert!(!ids.iter().any(|id| id.contains("claude")));

@@ -619,8 +619,7 @@ pub struct QueryConfig {
     pub model_registry: Option<std::sync::Arc<claurst_api::ModelRegistry>>,
     /// Managed agent (manager-executor) configuration.
     pub managed_agents: Option<claurst_core::ManagedAgentConfig>,
-    /// Preserve an explicit caller-selected model instead of allowing managed-agent
-    /// manager_model to replace it at query runtime.
+    /// Use the explicitly selected session model ahead of agent or manager defaults.
     pub preserve_selected_model: bool,
 }
 
@@ -664,6 +663,7 @@ impl QueryConfig {
             output_style_prompt: cfg.resolve_output_style_prompt(),
             working_directory: cfg.project_dir.as_ref().map(|p| p.display().to_string()),
             managed_agents: cfg.managed_agents.clone(),
+            preserve_selected_model: cfg.model.is_some(),
             ..Default::default()
         }
     }
@@ -682,6 +682,7 @@ impl QueryConfig {
             output_style_prompt: cfg.resolve_output_style_prompt(),
             working_directory: cfg.project_dir.as_ref().map(|p| p.display().to_string()),
             managed_agents: cfg.managed_agents.clone(),
+            preserve_selected_model: cfg.model.is_some(),
             ..Default::default()
         }
     }
@@ -1594,24 +1595,37 @@ fn should_emit_turn_complete(
     }
 }
 
+/// An explicit selection always wins over catalog ownership, including when
+/// two providers sell the same model or the model has just been released.
+fn explicit_model_route<'a>(
+    configured: Option<&'a str>,
+    model: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    use claurst_core::ProviderId;
+    ProviderId::split_model(model).or_else(|| {
+        let provider = ProviderId::canonical(configured?);
+        let id = model
+            .split_once('/')
+            .filter(|(prefix, _)| ProviderId::canonical(prefix) == provider)
+            .map_or(model, |(_, id)| id);
+        Some((provider, id))
+    })
+}
+
 fn selected_model_for_query(config: &QueryConfig) -> String {
-    let selected_model = if let Some(ref agent) = config.agent_definition {
-        agent.model.clone().unwrap_or_else(|| config.model.clone())
-    } else {
-        config.model.clone()
-    };
-
     if config.preserve_selected_model {
-        return selected_model;
+        return config.model.clone();
     }
-
     if let Some(ref ma_config) = config.managed_agents {
         if ma_config.enabled && !ma_config.manager_model.is_empty() {
             return ma_config.manager_model.clone();
         }
     }
-
-    selected_model
+    config
+        .agent_definition
+        .as_ref()
+        .and_then(|agent| agent.model.clone())
+        .unwrap_or_else(|| config.model.clone())
 }
 
 fn is_fallback_worthy_api_error(err: &ClaudeError) -> bool {
@@ -2222,7 +2236,22 @@ async fn run_query_loop_inner(
         };
 
         let system_for_provider = system.clone(); // used by non-Anthropic dispatch below
-        let mut req_builder = CreateMessageRequest::builder(&effective_model, config.max_tokens)
+        let configured_provider = tool_ctx.config.provider.as_deref().or_else(|| {
+            familiar_account
+                .as_ref()
+                .map(|account| account.provider.as_str())
+        });
+        let explicit_route = explicit_model_route(configured_provider, &effective_model);
+        if explicit_route
+            .is_some_and(|(provider, _)| provider == claurst_core::ProviderId::ANTIGRAVITY)
+            && config.provider_registry.is_none()
+        {
+            return QueryOutcome::Error(ClaudeError::Config(
+                "Antigravity CLI requires provider dispatch.".into(),
+            ));
+        }
+        let request_model = explicit_route.map_or(effective_model.as_str(), |(_, id)| id);
+        let mut req_builder = CreateMessageRequest::builder(request_model, config.max_tokens)
             .messages(api_messages)
             .system(system)
             .tools(api_tools);
@@ -2253,7 +2282,7 @@ async fn run_query_loop_inner(
         // thinking: they reject `budget_tokens`, `temperature`, `top_p`, and
         // `top_k` with a 400. For those, send `thinking: {type: "adaptive"}`
         // and steer reasoning depth via `output_config.effort` instead.
-        if claurst_core::effort::model_uses_adaptive_thinking(&effective_model) {
+        if claurst_core::effort::model_uses_adaptive_thinking(request_model) {
             // Enable adaptive thinking whenever the user expressed any
             // reasoning intent (an explicit budget or a chosen effort level).
             if effective_thinking_budget.is_some() || config.effort_level.is_some() {
@@ -2288,38 +2317,8 @@ async fn run_query_loop_inner(
         //   3. Model registry lookup (e.g. "gemini-3-flash-preview" → google)
         //   4. Default to "anthropic"
         if let Some(ref registry) = config.provider_registry {
-            let bound_model = familiar_account.as_ref().and_then(|account| {
-                if let Some((provider, model)) = effective_model.split_once('/') {
-                    return Some((
-                        claurst_api::registry::canonical_provider_id(provider).to_owned(),
-                        model.to_owned(),
-                    ));
-                }
-                config
-                    .model_registry
-                    .as_ref()
-                    .and_then(|models| models.get(&account.provider, &effective_model))
-                    .map(|_| (account.provider.clone(), effective_model.clone()))
-            });
-            let (provider_id_str, model_id_str) = if let Some(selected) = bound_model {
-                selected
-            } else if let Some(p) = tool_ctx
-                .config
-                .provider
-                .as_deref()
-                .filter(|p| *p != "anthropic")
-            {
-                // Explicit non-Anthropic provider in config — use it.
-                // If the stored model is in canonical "provider/model" form,
-                // strip the top-level provider prefix before sending it to the
-                // provider adapter. If it contains an additional slash
-                // (e.g. "meta-llama/Llama-3.3..." on OpenRouter), preserve it.
-                let provider_prefix = format!("{}/", p);
-                let model_id = effective_model
-                    .strip_prefix(&provider_prefix)
-                    .unwrap_or(&effective_model)
-                    .to_string();
-                (p.to_string(), model_id)
+            let (provider_id_str, model_id_str) = if let Some((provider, id)) = explicit_route {
+                (provider.to_owned(), id.to_owned())
             } else if let Some((p, m)) = effective_model.split_once('/') {
                 // No explicit provider but model has "provider/model" format.
                 // Check whether `p` is a known provider or just a model
@@ -2393,21 +2392,13 @@ async fn run_query_loop_inner(
                 // Use the shared model registry from QueryConfig if available;
                 // otherwise construct a temporary one.
                 let temp_reg;
-                let model_reg: &claurst_api::ModelRegistry = if let Some(ref shared) =
-                    config.model_registry
-                {
-                    shared
-                } else {
-                    temp_reg = {
-                        let mut r = claurst_api::ModelRegistry::new();
-                        if let Some(cache_dir) = dirs::cache_dir() {
-                            let cache_path = cache_dir.join("coven-code").join("models_dev.json");
-                            r.load_cache(&cache_path);
-                        }
-                        r
+                let model_reg: &claurst_api::ModelRegistry =
+                    if let Some(ref shared) = config.model_registry {
+                        shared
+                    } else {
+                        temp_reg = claurst_api::ModelRegistry::cached();
+                        &temp_reg
                     };
-                    &temp_reg
-                };
                 if let Some(detected_pid) = model_reg.find_provider_for_model(&effective_model) {
                     let pid_str = detected_pid.to_string();
                     if pid_str != "anthropic" {
@@ -2421,6 +2412,23 @@ async fn run_query_loop_inner(
                     (p.to_string(), effective_model.clone())
                 }
             };
+
+            let allow_delegation = !claurst_tools::workspace_scope::active();
+            if provider_id_str == claurst_core::ProviderId::ANTIGRAVITY
+                && (!allow_delegation || tool_ctx.config.hosted_review_enabled())
+            {
+                return QueryOutcome::Error(ClaudeError::Config(
+                    "Antigravity CLI cannot run in hosted review or a scoped workspace.".into(),
+                ));
+            }
+            if !tool_ctx
+                .config
+                .allows_provider_model(&provider_id_str, Some(&model_id_str))
+            {
+                return QueryOutcome::Error(ClaudeError::Config(format!(
+                    "Model {provider_id_str}/{model_id_str} is disabled by the provider configuration."
+                )));
+            }
 
             // Dispatch through the provider path for non-Anthropic providers,
             // AND for Anthropic when the pre-built client has no API key
@@ -2445,7 +2453,7 @@ async fn run_query_loop_inner(
                             account.provider, account.id
                         )));
                     }
-                    match claurst_api::registry::provider_for_familiar_account(account, !claurst_tools::workspace_scope::active()).await {
+                    match claurst_api::registry::provider_for_familiar_account(account, allow_delegation).await {
                         Some(provider) => Some(provider),
                         None => return QueryOutcome::Error(ClaudeError::Config(format!(
                             "Familiar account {}/{} is unavailable. Check the selected account’s sign-in or delegation policy. Run /account list --viable and select a replacement with /familiar account.",
@@ -2453,12 +2461,27 @@ async fn run_query_loop_inner(
                         ))),
                     }
                 } else {
-                    let runtime_provider =
+                    let runtime_provider = if provider_id_str == "anthropic" {
+                        claurst_api::registry::anthropic_provider_for_config(
+                            &tool_ctx.config,
+                            allow_delegation,
+                        )
+                        .await
+                    } else {
                         claurst_api::registry::runtime_provider_for_with_delegation(
                             &provider_id_str,
-                            !claurst_tools::workspace_scope::active(),
-                        );
-
+                            allow_delegation,
+                        )
+                    };
+                    if provider_id_str == "anthropic"
+                        && !allow_delegation
+                        && runtime_provider.is_none()
+                    {
+                        return QueryOutcome::Error(ClaudeError::Config(
+                            "A scoped workspace requires direct Anthropic credentials for Claude."
+                                .into(),
+                        ));
+                    }
                     let registry_provider = if runtime_provider.is_some() {
                         // Fresh auth_store key available — use it instead of the
                         // (possibly stale) registry entry.
@@ -2782,11 +2805,18 @@ async fn run_query_loop_inner(
                     // though they never reached a protocol terminal event.
                     // Preserve them before issuing a fresh request.
                     if provider_stream_stalled
-                        && claurst_api::registry::canonical_provider_id(&provider_id_str)
-                            == claurst_core::provider_id::ProviderId::CODEX
+                        && matches!(
+                            provider_id_str.as_str(),
+                            claurst_core::ProviderId::CODEX | claurst_core::ProviderId::ANTIGRAVITY
+                        )
                     {
+                        let detail = if provider_id_str == claurst_core::ProviderId::ANTIGRAVITY {
+                            "Antigravity CLI"
+                        } else {
+                            "Codex"
+                        };
                         terminal_stream_error = Some(ClaudeError::Api(format!(
-                            "Codex stream stalled after {} seconds of silence. The server accepted the request. Review any partial output before sending another turn.",
+                            "{detail} stream stalled after {} seconds of silence. Review any partial output before sending another turn.",
                             provider_stall_timeout.as_secs()
                         )));
                     } else if provider_stream_stalled && retries_left > 0 {
@@ -3133,6 +3163,10 @@ async fn run_query_loop_inner(
                         message: assistant_msg,
                         usage,
                     };
+                } else if provider_id_str == claurst_core::ProviderId::ANTIGRAVITY {
+                    return QueryOutcome::Error(ClaudeError::Config(
+                        "Antigravity CLI is unavailable. Install agy and sign in with agy.".into(),
+                    ));
                 } else if provider_id_str != "anthropic" {
                     // Non-Anthropic provider detected but no API key / credentials
                     // available.  Return a clear error instead of silently falling
@@ -8815,9 +8849,40 @@ mod tests {
     }
 
     #[test]
+    fn model_catalog_explicit_model_route_keeps_the_selected_runtime_and_opaque_id() {
+        for provider in ["anthropic", "codex", "antigravity"] {
+            for id in [
+                "claude-future",
+                "gpt-future",
+                "unpublished",
+                "vendor/preview",
+            ] {
+                assert_eq!(
+                    explicit_model_route(Some(provider), id),
+                    Some((provider, id))
+                );
+                let qualified = format!("{provider}/{id}");
+                assert_eq!(
+                    explicit_model_route(Some("codex"), &qualified),
+                    Some((provider, id))
+                );
+            }
+        }
+        assert_eq!(
+            explicit_model_route(None, "agy/claude-future"),
+            Some(("antigravity", "claude-future"))
+        );
+        assert_eq!(explicit_model_route(None, "unknown"), None);
+    }
+
+    #[test]
     fn test_explicit_model_selection_blocks_managed_agent_override() {
         let mut cfg = make_config(None, None);
         cfg.preserve_selected_model = true;
+        cfg.agent_definition = Some(claurst_core::config::AgentDefinition {
+            model: Some("codex/agent-model".into()),
+            ..Default::default()
+        });
         cfg.managed_agents = Some(claurst_core::ManagedAgentConfig {
             enabled: true,
             manager_model: "openai/gpt-4o".to_string(),

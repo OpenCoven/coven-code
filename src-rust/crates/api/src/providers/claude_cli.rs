@@ -60,8 +60,9 @@ use crate::provider_types::{
     StreamEvent, SystemPromptStyle,
 };
 
-mod stderr;
-use stderr::StderrDrain;
+use super::stderr::StderrDrain;
+
+mod model_catalog;
 
 #[cfg(all(test, unix))]
 mod background_work_tests;
@@ -664,6 +665,20 @@ impl ClaudeCliProvider {
         }
     }
 
+    /// Use the active named subscription's CLI-owned configuration, or the
+    /// CLI's default configuration when no named subscription is selected.
+    pub fn for_active_profile() -> Self {
+        let accounts = claurst_core::accounts::AccountRegistry::load();
+        let mut provider = Self::new();
+        if let Some(profile) = accounts
+            .active_profile(ProviderId::ANTHROPIC)
+            .filter(|p| p.claude_cli)
+        {
+            provider.config_dir = Some(claurst_core::accounts::claude_cli::config_dir(&profile.id));
+        }
+        provider
+    }
+
     fn binary_or_default(&self) -> PathBuf {
         self.binary
             .clone()
@@ -1189,7 +1204,7 @@ impl LlmProvider for ClaudeCliProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        Ok(super::anthropic::claude_model_catalog())
+        self.cli_model_catalog().await
     }
 
     async fn health_check(&self) -> Result<ProviderStatus, ProviderError> {

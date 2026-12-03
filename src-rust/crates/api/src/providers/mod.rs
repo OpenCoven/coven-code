@@ -13,3 +13,7 @@ pub mod claude_cli;
 pub use claude_cli::ClaudeCliProvider;
 
 pub mod claude_cli_policy;
+
+pub mod antigravity;
+mod stderr;
+pub use antigravity::AntigravityProvider;

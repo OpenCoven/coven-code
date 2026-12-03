@@ -20,7 +20,8 @@
 // always available as a fallback.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -252,6 +253,33 @@ fn default_true() -> bool {
 }
 
 impl ModelEntry {
+    pub(crate) fn from_discovery(info: ModelInfo) -> Self {
+        Self {
+            info,
+            family: None,
+            status: ModelStatus::Active,
+            release_date: None,
+            last_updated: None,
+            knowledge: None,
+            open_weights: false,
+            tool_calling: false,
+            reasoning: false,
+            structured_output: false,
+            temperature: false,
+            attachment: false,
+            interleaved: None,
+            modalities_input: Vec::new(),
+            modalities_output: Vec::new(),
+            cost_input: None,
+            cost_output: None,
+            cost_cache_read: None,
+            cost_cache_write: None,
+            cost: CostBreakdown::default(),
+            provider_override: None,
+            experimental_modes: HashMap::new(),
+        }
+    }
+
     /// Whether this model accepts image input.  Derived from `modalities_input`.
     ///
     /// Kept as a method (rather than a field) so the registry only stores one
@@ -841,11 +869,40 @@ impl ModelRegistry {
     // Network refresh
     // -----------------------------------------------------------------------
 
-    /// Resolve the models.dev source URL, honoring env-var overrides.
-    fn source_url() -> String {
+    pub fn source_url() -> String {
         std::env::var("COVEN_CODE_MODELS_URL")
             .or_else(|_| std::env::var("MODELS_DEV_URL"))
             .unwrap_or_else(|_| "https://models.dev/api.json".to_string())
+    }
+
+    pub fn cache_file() -> PathBuf {
+        let url = Self::source_url();
+        let filename = if url == "https://models.dev/api.json" {
+            "models.json".to_owned()
+        } else {
+            format!(
+                "models-{:016x}.json",
+                xxhash_rust::xxh64::xxh64(url.as_bytes(), 0)
+            )
+        };
+        dirs::cache_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("coven-code")
+            .join(filename)
+    }
+
+    /// Load public metadata only. Account-specific inventory is never shared on disk.
+    pub fn cached() -> Self {
+        let path = Self::cache_file();
+        let mut registry = Self::new().with_cache_path(path.clone());
+        if let Some(pin) = std::env::var_os("COVEN_CODE_MODELS_PATH") {
+            registry.load_cache(&PathBuf::from(pin));
+        } else if path.exists() {
+            registry.load_cache(&path);
+        } else if Self::source_url() == "https://models.dev/api.json" {
+            registry.load_cache(&path.with_file_name("models_dev.json"));
+        }
+        registry
     }
 
     /// Whether the configured cache file is newer than the refresh interval.
@@ -868,50 +925,74 @@ impl ModelRegistry {
         }
     }
 
-    /// Attempt to refresh the registry from the models.dev public API.
-    ///
-    /// Returns `Ok(true)` if new data was fetched, `Ok(false)` if the cache
-    /// was still fresh.  Honors `COVEN_CODE_DISABLE_MODELS_FETCH` and
-    /// `COVEN_CODE_DISABLE_NONESSENTIAL_TRAFFIC`.  All network
-    /// or parse failures are silenced — the bundled snapshot is always
-    /// sufficient.
+    /// Refresh stale public metadata, preserving the previous cache on failure.
     pub async fn refresh_from_models_dev(&mut self) -> anyhow::Result<bool> {
-        if claurst_core::traffic_opt_out::traffic_opted_out(
-            claurst_core::traffic_opt_out::DISABLE_MODELS_FETCH_ENV,
-        ) {
-            return Ok(false);
-        }
-        if self.cache_is_fresh() {
-            return Ok(false);
-        }
+        self.refresh(false).await
+    }
 
-        let url = Self::source_url();
+    pub async fn refresh(&mut self, force: bool) -> anyhow::Result<bool> {
+        if std::env::var_os("COVEN_CODE_MODELS_PATH").is_some()
+            || claurst_core::traffic_opt_out::traffic_opted_out(
+                claurst_core::traffic_opt_out::DISABLE_MODELS_FETCH_ENV,
+            )
+            || (!force && self.cache_is_fresh())
+        {
+            return Ok(false);
+        }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()?;
-
-        let resp = client.get(&url).send().await;
-        match resp {
-            Ok(r) if r.status().is_success() => {
-                let text = r.text().await?;
-                if let Some(parsed) = parse_snapshot_str(&text) {
-                    self.entries.extend(parsed.models);
-                    self.providers.extend(parsed.providers);
-                    if let Some(ref path) = self.cache_path.clone() {
-                        // Write the raw response so future loads can re-parse
-                        // it identically.  Best-effort; ignore I/O errors.
-                        if let Some(parent) = path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = std::fs::write(path, &text);
-                    }
-                    return Ok(true);
-                }
-                Ok(false)
-            }
-            // Fail silently — bundled snapshot is sufficient.
-            _ => Ok(false),
+        let url = Self::source_url();
+        let mut response = client
+            .get(&url)
+            .header(
+                reqwest::header::USER_AGENT,
+                concat!("Coven/", env!("CARGO_PKG_VERSION")),
+            )
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            anyhow::ensure!(
+                chunk.len() <= 64 * 1024 * 1024 - bytes.len(),
+                "public model catalog exceeds 64 MiB"
+            );
+            bytes.extend_from_slice(&chunk);
         }
+        let parsed = parse_snapshot_bytes(&bytes)
+            .filter(|catalog| {
+                !catalog.models.is_empty()
+                    && catalog.models.values().all(|m| {
+                        !m.info.provider_id.is_empty()
+                            && !m.info.provider_id.chars().any(char::is_control)
+                            && !m.info.id.is_empty()
+                            && !m.info.id.chars().any(char::is_control)
+                            && !m.info.name.trim().is_empty()
+                            && !m.info.name.chars().any(char::is_control)
+                    })
+            })
+            .ok_or_else(|| anyhow::anyhow!("model catalog contains no valid models"))?;
+        if let Some(path) = &self.cache_path {
+            publish_snapshot(path, &bytes)?;
+            if url == "https://models.dev/api.json" {
+                let legacy = path.with_file_name("models_dev.json");
+                if let Err(error) = publish_snapshot(&legacy, &bytes) {
+                    tracing::debug!(%error, "could not mirror catalog for older clients");
+                }
+            }
+        }
+        self.apply_snapshot(parsed);
+        Ok(true)
+    }
+
+    fn apply_snapshot(&mut self, snapshot: ParsedSnapshot) {
+        // A provider's refreshed inventory supersedes its older model IDs.
+        // A partial mirror can still inherit other providers from the bundle.
+        self.entries
+            .retain(|_, entry| !snapshot.providers.contains_key(&*entry.info.provider_id));
+        self.entries.extend(snapshot.models);
+        self.providers.extend(snapshot.providers);
     }
 
     // -----------------------------------------------------------------------
@@ -939,8 +1020,7 @@ impl ModelRegistry {
             // against an accidentally-empty response wiping the bundled
             // snapshot.
             if !parsed.models.is_empty() {
-                self.entries.extend(parsed.models);
-                self.providers.extend(parsed.providers);
+                self.apply_snapshot(parsed);
                 return;
             }
         }
@@ -950,6 +1030,19 @@ impl ModelRegistry {
             self.entries.extend(entries);
         }
     }
+}
+
+fn publish_snapshot(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    staged.persist(path)?;
+    Ok(())
 }
 
 impl Default for ModelRegistry {

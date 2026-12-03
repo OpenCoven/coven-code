@@ -46,7 +46,6 @@ base64 = "0.22"
 image = { workspace = true }
 open = "5"
 urlencoding = "2"
-xxhash-rust = { version = "0.8", features = ["xxh64"] }
 
 tempfile = { workspace = true }
 sha2 = { workspace = true }

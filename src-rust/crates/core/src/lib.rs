@@ -887,6 +887,15 @@ pub mod config {
         pub options: HashMap<String, serde_json::Value>,
     }
 
+    impl ProviderConfig {
+        pub fn allows_model(&self, id: &str) -> bool {
+            self.enabled
+                && !self.models_blacklist.iter().any(|model| model == id)
+                && (self.models_whitelist.is_empty()
+                    || self.models_whitelist.iter().any(|model| model == id))
+        }
+    }
+
     impl std::fmt::Debug for ProviderConfig {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("ProviderConfig")
@@ -1509,14 +1518,19 @@ pub mod config {
         }
 
         pub fn selected_provider_id(&self) -> &str {
-            self.provider
+            use crate::ProviderId;
+            self.model
                 .as_deref()
+                .and_then(ProviderId::split_model)
+                .map(|(provider, _)| provider)
+                .or_else(|| self.provider.as_deref().map(ProviderId::canonical))
                 .or_else(|| {
                     self.model
-                        .as_deref()
-                        .and_then(|model| model.split_once('/').map(|(provider, _)| provider))
+                        .as_deref()?
+                        .split_once('/')
+                        .map(|(prefix, _)| prefix)
                 })
-                .unwrap_or("anthropic")
+                .unwrap_or(ProviderId::ANTHROPIC)
         }
 
         pub fn runtime_mode(&self) -> crate::hosted_review::RuntimeMode {
@@ -1554,10 +1568,9 @@ pub mod config {
             if let Some(ref m) = self.model {
                 return m;
             }
-            match self.provider.as_deref() {
-                Some("openai") | Some("codex") | Some("openai-codex") => {
-                    crate::codex_oauth::DEFAULT_CODEX_MODEL
-                }
+            match self.selected_provider_id() {
+                crate::ProviderId::ANTIGRAVITY => "default",
+                "openai" | "codex" => crate::codex_oauth::DEFAULT_CODEX_MODEL,
                 _ => crate::constants::DEFAULT_MODEL, // Anthropic default
             }
         }
@@ -1595,6 +1608,15 @@ pub mod config {
                 .filter(|prompt| !prompt.trim().is_empty())
         }
 
+        /// All configured aliases of a runtime must permit listing or selecting the model.
+        pub fn allows_provider_model(&self, provider: &str, model: Option<&str>) -> bool {
+            let provider = crate::ProviderId::canonical(provider);
+            self.provider_configs
+                .iter()
+                .filter(|(id, _)| crate::ProviderId::canonical(id) == provider)
+                .all(|(_, policy)| model.map_or(policy.enabled, |id| policy.allows_model(id)))
+        }
+
         pub fn resolve_provider_api_key(&self, provider_id: &str) -> Option<String> {
             let provider_cfg = self.provider_configs.get(provider_id);
             if provider_cfg.is_some_and(|provider| !provider.enabled) {
@@ -1624,8 +1646,11 @@ pub mod config {
 
         pub fn resolve_anthropic_api_key(&self) -> Option<String> {
             self.api_key
-                .clone()
-                .filter(|key| !key.is_empty())
+                .as_ref()
+                .filter(|key| {
+                    self.selected_provider_id() == crate::ProviderId::ANTHROPIC && !key.is_empty()
+                })
+                .cloned()
                 .or_else(|| {
                     self.provider_configs
                         .get("anthropic")

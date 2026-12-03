@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+dirs = { workspace = true }
+tempfile = { workspace = true }
 claurst-core = { workspace = true }
+chrono = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
 reqwest = { workspace = true }
@@ -22,5 +25,3 @@ async-stream = { workspace = true }
 [dev-dependencies]
 # Unique temporary fixture directories in Codex goal tests.
 uuid = { workspace = true }
-tempfile = { workspace = true }
-tracing-subscriber = { workspace = true }

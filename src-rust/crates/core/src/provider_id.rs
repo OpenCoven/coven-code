@@ -31,6 +31,25 @@ impl ProviderId {
 
     pub const ANTHROPIC: &'static str = "anthropic";
     pub const CODEX: &'static str = "codex";
+    pub const ANTIGRAVITY: &'static str = "antigravity";
+
+    /// Normalize runtime aliases without rewriting vendor model IDs.
+    pub fn canonical(id: &str) -> &str {
+        match id {
+            "openai-codex" => Self::CODEX,
+            "agy" => Self::ANTIGRAVITY,
+            other => other,
+        }
+    }
+
+    /// Split one explicit runtime prefix. Opaque IDs may contain further slashes.
+    pub fn split_model(selection: &str) -> Option<(&str, &str)> {
+        let (prefix, model) = selection.split_once('/')?;
+        let provider = Self::canonical(prefix);
+        matches!(provider, Self::ANTHROPIC | Self::CODEX | Self::ANTIGRAVITY)
+            .then_some((provider, model))
+    }
+
     /// Underlying vendor id for Codex's gpt-* models.
     pub const OPENAI: &'static str = "openai";
 }

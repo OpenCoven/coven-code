@@ -570,8 +570,7 @@ plugins simultaneously.
 
 ## Providers
 
-Coven Code supports two providers: **Anthropic** (Claude) and **Codex**. Set the
-active provider via the `provider` key in settings or the `--provider` CLI flag.
+Set `provider` in settings or pass `--provider` to select Claude, Codex or Google Antigravity.
 
 ### Provider IDs
 
@@ -579,8 +578,9 @@ active provider via the `provider` key in settings or the `--provider` CLI flag.
 |-------------|----------------------------|
 | `anthropic` | API key, or the local Claude CLI with its own login |
 | `codex` | ChatGPT/Codex OAuth |
+| `antigravity` (alias `agy`) | Google login owned by the local `agy` CLI |
 
-Use `coven-code models` and `/model` to inspect the installed model catalog.
+Use `coven-code models <provider> --refresh --json` and `/model` to discover models for the selected account. A row marked `unverified` comes from fallback metadata. An explicit `antigravity/<selector>` selects the Google transport.
 See [authentication](auth.md) for account setup; Codex does not use an OpenAI API key.
 
 ### Per-provider configuration
@@ -624,6 +624,8 @@ and `api_base` override the corresponding environment variables.
 | `ANTHROPIC_API_KEY` | Anthropic API key. Checked after the `config.api_key` setting. |
 | `ANTHROPIC_BASE_URL` | Override the Anthropic API base URL. |
 | `COVEN_CODE_HOME` | Explicit engine-home override. |
+| `COVEN_CODE_AGY_BIN` | Executable for Antigravity discovery and turns. Defaults to `agy` on `PATH`. |
+| `COVEN_CODE_MODELS_URL` / `COVEN_CODE_MODELS_PATH` | Select a catalog mirror or pin public model metadata to a local models.dev-format JSON file. A local pin takes precedence. |
 | `COVEN_HOME` | Relocate the shared Coven home. |
 | `COVEN_CODE_PROVIDER` | Active provider. Equivalent to `--provider`. |
 | `COVEN_CODE_API_BASE` | Override the API base URL for the active provider. Equivalent to `--api-base`. |
