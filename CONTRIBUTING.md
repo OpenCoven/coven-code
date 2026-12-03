@@ -58,3 +58,33 @@ OpenCoven is not a contribution vehicle for proprietary forks. If you are buildi
 ## Questions?
 
 Join the Discord: https://discord.gg/OpenCoven
+
+## Repeating timing-sensitive tests
+
+Use Python 3 and the Rust toolchain pinned in Rust CI. From the repository root, the commands below build once per suite and run each exact test in separate processes with bounded concurrency. Each row reports attempts, failures and wall time for that case. The runner prints the first failed attempt's output and exits nonzero if any attempt failed, including a filter that ran zero tests.
+
+```sh
+export RUSTUP_TOOLCHAIN=1.100.0
+python3 scripts/repeat-timing-tests.py mcp --attempts 300 --workers 4
+python3 scripts/repeat-timing-tests.py parity --attempts 30 --workers 2
+python3 scripts/repeat-timing-tests.py stop --attempts 10 --workers 2  # native macOS
+```
+
+On native Windows, run `python scripts/repeat-timing-tests.py windows --attempts 5 --workers 2` with the pinned toolchain and Windows PowerShell available. To repeat these suites on the hosted operating systems, dispatch **Rust CI** with the **Repeat the timing-sensitive fixtures** option enabled, or run `gh workflow run rust-ci.yml --ref BRANCH -f repeat_timing_tests=true`. Keep the run URL and the tested SHA with your results.
+
+| Case | What a passing run establishes |
+|---|---|
+| MCP OAuth | Revocation retires a pending callback and releases its port. A callback binds the port from its redirect URI even when multiple processes are testing at once. |
+| Endpoint privacy | A refused GET and a refused discovered POST report the connection category and redact the fixture's endpoint secrets. These fixtures expect loopback port 1 to refuse connections. |
+| Classic/Next parity | The two renderers agree on input-owning surfaces with elapsed turn time fixed for both draws. |
+| macOS scoped Stop | The shell writes the control file, receives Stop in the run's process group, is reaped and leaves the second file absent. |
+| Windows cleanup | Cancellation stops the active PowerShell ticker and its grandchild in their respective cases. Ordinary background completion preserves exit code 3 and leaves the intended detached child running. |
+| Windows installer | A redirect reaches a slow body, the production download times out, and the installation fixture observes cleanup. |
+| Terminal quit | Double Ctrl+C returns control to the shell. The separate raw-PTY checks verify keyboard restoration in Classic and Next. |
+
+For terminal quit, build the engine with `(cd src-rust && cargo build --locked -p claurst)`, then run each size against that binary. The terminal harness prints the assertions and final counts. Its README describes the scratch settings and captured panes.
+
+```sh
+REQUIRE_TMUX=1 TUI_WIDTH=80 TUI_HEIGHT=24 bash scripts/tui-tests/run.sh 06_quit
+REQUIRE_TMUX=1 TUI_WIDTH=120 TUI_HEIGHT=40 bash scripts/tui-tests/run.sh 06_quit
+```
