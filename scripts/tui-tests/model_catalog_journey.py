@@ -273,6 +273,13 @@ def run_case(binary, root, runtime, ui, server):
         answer = f"answered-{runtime}-{selected}"
         submit("Reply with the test marker.")
         shown(answer)
+        if runtime == "agy":
+            assert answer in cli("--print", "Check the picker selection after restart.")
+            (root / "account").write_text("offline")
+            submit("/model agy/unlisted-explicit")
+            wait_for(lambda: json.loads(settings.read_text()).get("config", {}).get("model")
+                     == "antigravity/unlisted-explicit", "typed model selection was not persisted")
+            answer = "answered-agy-unlisted-explicit"
     finally:
         subprocess.run([*tmux_cmd, "kill-server"], capture_output=True)
     # A newly started engine must dispatch the persisted selection, even after

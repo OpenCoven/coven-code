@@ -1131,6 +1131,7 @@ impl LlmProvider for CodexProvider {
                 id: ModelId::new(m.slug),
                 provider_id: self.id.clone(),
                 name: m.display_name,
+                provider_status: None,
                 context_window: m.context_window.or(m.max_context_window).unwrap_or(0),
                 max_output_tokens: m.max_output_tokens.unwrap_or(0),
             })

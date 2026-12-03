@@ -4851,6 +4851,12 @@ async fn run_interactive(
                                 Some(CommandResult::ConfigChangeMessage(new_cfg, msg)) => {
                                     let mut applied_cfg = new_cfg;
                                     normalize_provider_from_model(&mut applied_cfg);
+                                    if cmd_name == "model" && !cmd_args.is_empty() {
+                                        if let Err(error) = Settings::save_model_selection(&applied_cfg) {
+                                            app.show_command_error(format!("Could not save the model selection: {error}"));
+                                            continue;
+                                        }
+                                    }
                                     if applied_cfg.model != cmd_ctx.config.model || applied_cfg.provider != cmd_ctx.config.provider {
                                         base_query_config.preserve_selected_model = true;
                                     }

@@ -69,6 +69,7 @@ fn parse_models(text: &str) -> Result<Vec<ModelInfo>, ProviderError> {
                 provider_id: ProviderId::ANTIGRAVITY.into(),
                 name: label.to_owned(),
                 // agy models publishes names only.
+                provider_status: None,
                 context_window: 0,
                 max_output_tokens: 0,
             });

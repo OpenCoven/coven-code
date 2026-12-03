@@ -55,7 +55,7 @@ pub enum Modality {
     Pdf,
 }
 
-/// Model lifecycle status as reported by models.dev.
+/// Model lifecycle used for public metadata and authenticated discovery.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelStatus {
@@ -255,9 +255,9 @@ fn default_true() -> bool {
 impl ModelEntry {
     pub(crate) fn from_discovery(info: ModelInfo) -> Self {
         Self {
+            status: info.provider_status.unwrap_or_default(),
             info,
             family: None,
-            status: ModelStatus::Active,
             release_date: None,
             last_updated: None,
             knowledge: None,
@@ -562,6 +562,7 @@ fn transform_api(api: md::ApiJson) -> ParsedSnapshot {
                     id: mid,
                     provider_id: pid.clone(),
                     name: m.name,
+                    provider_status: None,
                     context_window: ctx_window,
                     max_output_tokens: max_output,
                 },

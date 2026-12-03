@@ -1037,9 +1037,14 @@ impl SlashCommand for ModelCommand {
             };
             let mut new_config = ctx.config.clone();
             new_config.model = Some(model_str.clone());
-            if let Some((provider, _)) = claurst_core::ProviderId::split_model(&model_str) {
-                new_config.provider = Some(provider.to_owned());
+            let (provider, id) = claurst_core::ProviderId::split_model(&model_str)
+                .unwrap_or_else(|| (ctx.config.selected_provider_id(), &model_str));
+            if !ctx.config.allows_provider_model(provider, Some(id)) {
+                return CommandResult::Error(format!(
+                    "Model {provider}/{id} is disabled by the provider configuration."
+                ));
             }
+            new_config.provider = Some(provider.to_owned());
             CommandResult::ConfigChangeMessage(new_config, confirmation)
         }
     }

@@ -207,7 +207,7 @@ impl ProviderRegistry {
 
     /// Register a provider. Returns `&mut self` for builder chaining.
     pub fn register(&mut self, provider: Arc<dyn LlmProvider>) -> &mut Self {
-        let id = provider.id().clone();
+        let id = ProviderId::new(canonical_provider_id(provider.id()));
         self.providers.insert(id, provider);
         self
     }
@@ -217,6 +217,11 @@ impl ProviderRegistry {
     /// # Panics
     /// Panics if no provider with that ID has been registered.
     pub fn set_default(&mut self, id: ProviderId) -> &mut Self {
+        let id = if canonical_provider_id(&id) == &*id {
+            id
+        } else {
+            canonical_provider_id(&id).into()
+        };
         assert!(
             self.providers.contains_key(&id),
             "set_default: provider '{}' is not registered",
@@ -228,7 +233,7 @@ impl ProviderRegistry {
 
     /// Get a provider by ID.
     pub fn get(&self, id: &ProviderId) -> Option<&Arc<dyn LlmProvider>> {
-        self.providers.get(id)
+        self.providers.get(canonical_provider_id(id))
     }
 
     /// Get the default provider.

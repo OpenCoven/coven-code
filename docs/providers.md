@@ -189,7 +189,7 @@ The above example allows only `claude-opus-4-6` and `claude-sonnet-4-6` (whiteli
 
 ## Model Registry
 
-Run `coven-code models <provider> --refresh --json` to refresh public metadata and query the active account. Reopen `/model` in Classic or Next to refresh that picker. The same binary can list and select a model introduced after installation. Each JSON key is `provider/model`.
+Run `coven-code models <provider> --refresh --json` to refresh public metadata and query the active account. Reopen `/model` in Classic or Next to refresh that picker. The same binary can list and select a model introduced after installation. Each JSON key is `provider/model`. Choosing a model in the picker or entering `/model <provider>/<selector>` saves that selection for the next session. Project-local model preferences use the provider selected in trusted settings.
 
 | Transport | Source of account-visible selectors |
 |---|---|

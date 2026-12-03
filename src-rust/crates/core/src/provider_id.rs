@@ -68,6 +68,12 @@ impl Deref for ProviderId {
     }
 }
 
+impl std::borrow::Borrow<str> for ProviderId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 impl From<String> for ProviderId {
     fn from(s: String) -> Self {
         ProviderId(s)

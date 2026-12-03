@@ -31,6 +31,11 @@ pub struct ModelInfo {
     /// Human-readable display name (e.g. `"Claude Opus 4.5"`).
     pub name: String,
 
+    /// Lifecycle reported by the authenticated transport, if available.
+    /// The merged inventory publishes its effective status on ModelEntry.
+    #[serde(skip)]
+    pub provider_status: Option<crate::model_registry::ModelStatus>,
+
     /// Context window in tokens, or zero if the transport did not report it.
     pub context_window: u32,
 

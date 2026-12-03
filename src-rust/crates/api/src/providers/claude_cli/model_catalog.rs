@@ -109,6 +109,7 @@ impl ClaudeCliProvider {
                     id: ModelId::new(m.value),
                     provider_id: self.id.clone(),
                     name: m.display_name,
+                    provider_status: None,
                     context_window: 0,
                     max_output_tokens: 0,
                 })

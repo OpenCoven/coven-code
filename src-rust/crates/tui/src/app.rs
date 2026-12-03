@@ -1991,7 +1991,9 @@ impl App {
         let picker_title = provider_name.clone();
         self.fast_mode = false;
         self.set_provider_default(provider_id.clone());
-        self.persist_provider_and_model();
+        if !self.persist_provider_and_model() {
+            return;
+        }
         self.has_credentials = true;
         self.status_message = Some(format!(
             "{} {}. Choose a model to start.",
@@ -2044,12 +2046,12 @@ impl App {
         }
     }
 
-    fn persist_provider_and_model(&self) {
-        let mut settings = Settings::load_sync().unwrap_or_default();
-        settings.provider = self.config.provider.clone();
-        settings.config.provider = self.config.provider.clone();
-        settings.config.model = self.config.model.clone();
-        let _ = settings.save_sync();
+    fn persist_provider_and_model(&mut self) -> bool {
+        if let Err(error) = Settings::save_model_selection(&self.config) {
+            self.show_command_error(format!("Could not save the model selection: {error}"));
+            return false;
+        }
+        true
     }
 
     /// Switch the active provider while clearing any explicit model override.
@@ -3269,7 +3271,9 @@ impl App {
                     && !self.rate_limit_recovery.model.contains("haiku") =>
             {
                 self.set_model(SONNET_MODEL.to_string());
-                self.persist_provider_and_model();
+                if !self.persist_provider_and_model() {
+                    return;
+                }
                 self.rate_limit_recovery
                     .request_retry(Some(SONNET_MODEL.to_string()));
                 self.status_message = Some(format!("Retrying on {}…", SONNET_MODEL));
@@ -3279,7 +3283,9 @@ impl App {
                     && !self.rate_limit_recovery.model.contains("haiku") =>
             {
                 self.set_model(HAIKU_MODEL.to_string());
-                self.persist_provider_and_model();
+                if !self.persist_provider_and_model() {
+                    return;
+                }
                 self.rate_limit_recovery
                     .request_retry(Some(HAIKU_MODEL.to_string()));
                 self.status_message = Some(format!("Retrying on {}…", HAIKU_MODEL));
@@ -5144,7 +5150,9 @@ impl App {
                         };
                         self.config.provider = Some(provider.to_owned());
                         self.set_model(full_model.clone());
-                        self.persist_provider_and_model();
+                        if !self.persist_provider_and_model() {
+                            return false;
+                        }
                         let effort_hint = effort
                             .map(|e| format!(" [{}]", e.label()))
                             .unwrap_or_default();

@@ -320,6 +320,11 @@ impl LlmProvider for AnthropicProvider {
                 name: model.display_name.unwrap_or_else(|| model.id.clone()),
                 id: ModelId::new(model.id),
                 provider_id: self.id.clone(),
+                provider_status: match model.lifecycle.as_deref() {
+                    Some("active") => Some(crate::ModelStatus::Active),
+                    Some("deprecated") => Some(crate::ModelStatus::Deprecated),
+                    _ => None,
+                },
                 context_window: model.max_input_tokens.unwrap_or(0),
                 max_output_tokens: model.max_tokens.unwrap_or(0),
             })
@@ -401,8 +406,8 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_pages_with_the_selected_key_and_ignores_retired_ids() {
-        let first = r#"{"data":[{"id":"future-model","display_name":"Future","created_at":"2026-10-18T12:20:00Z","max_input_tokens":150000,"max_tokens":16384}],"has_more":true,"last_id":"future-model"}"#;
-        let second = r#"{"data":[{"id":"retired-model","lifecycle":"retired"},{"id":"available-model","created_at":42}],"has_more":false}"#;
+        let first = r#"{"data":[{"id":"future-model","lifecycle":"active","display_name":"Future","created_at":"2026-10-18T12:20:00Z","max_input_tokens":150000,"max_tokens":16384}],"has_more":true,"last_id":"future-model"}"#;
+        let second = r#"{"data":[{"id":"retired-model","lifecycle":"retired"},{"id":"available-model","lifecycle":"deprecated","created_at":42}],"has_more":false}"#;
         let (base, requests) =
             super::super::http_util::catalog_fixture(vec![(200, first), (200, second)]).await;
         let provider = AnthropicProvider::from_config(ClientConfig {
@@ -424,7 +429,24 @@ mod tests {
             ),
             ("Future", 150000, 16384)
         );
+        assert_eq!(models[0].provider_status, Some(crate::ModelStatus::Active));
+        assert_eq!(
+            models[1].provider_status,
+            Some(crate::ModelStatus::Deprecated)
+        );
         assert_eq!(models[1].context_window, 0);
+        let rows = crate::ModelRegistry::new().inventory(
+            ProviderId::ANTHROPIC,
+            Some(models),
+            &claurst_core::config::Config::default(),
+        );
+        let include_experimental = std::env::var("COVEN_CODE_ENABLE_EXPERIMENTAL_MODELS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        assert_eq!(
+            rows.iter()
+                .any(|row| row.model.info.id == "available-model"),
+            include_experimental
+        );
         let requests = requests.await.unwrap();
         assert!(requests[0].starts_with("GET /v1/models?limit=1000 "));
         assert!(requests[1].starts_with("GET /v1/models?limit=1000&after_id=future-model "));

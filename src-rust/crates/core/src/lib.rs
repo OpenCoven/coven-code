@@ -2099,6 +2099,15 @@ pub mod config {
             Ok(())
         }
 
+        /// Persist only the provider and model explicitly selected in an interactive session.
+        pub fn save_model_selection(config: &Config) -> anyhow::Result<()> {
+            let mut settings = Self::load_sync()?;
+            settings.provider.clone_from(&config.provider);
+            settings.config.provider.clone_from(&config.provider);
+            settings.config.model.clone_from(&config.model);
+            settings.save_sync()
+        }
+
         pub fn set_file_autocomplete_limit(&mut self, value: usize) {
             set_file_limit(
                 &mut self.file_autocomplete_limit,
@@ -2269,7 +2278,22 @@ pub mod config {
                 // so that mode is the user's alone: a repository's file must
                 // neither choose it nor, by leaving it out, reset it.
                 let permission_mode = merged.config.permission_mode.clone();
-                merged = Self::merge(merged, Self::sanitize_project_settings(project_settings));
+                let mut project = Self::sanitize_project_settings(project_settings);
+                if let Some(model) = project.config.model.as_deref() {
+                    let trusted = merged.effective_config();
+                    let provider = trusted.selected_provider_id();
+                    if crate::ProviderId::split_model(model)
+                        .is_some_and(|(requested, _)| requested != provider)
+                    {
+                        // Ignore the cross-provider override, retaining the user's selection.
+                        project.config.model = None;
+                    } else {
+                        // An unqualified repository model (even a known public ID) may
+                        // select a model only on the trusted transport.
+                        project.config.provider = Some(provider.to_owned());
+                    }
+                }
+                merged = Self::merge(merged, project);
                 merged.config.permission_mode = permission_mode;
             }
             merged
@@ -3558,13 +3582,12 @@ pub mod config {
             ));
         }
 
-        /// The permission mode `load_hierarchical` gives for these file
-        /// contents: the user's engine and shared settings, and a repository's.
-        fn loaded_permission_mode(
+        /// Load a user's engine and shared settings together with a repository's.
+        fn loaded_test_config(
             engine: Option<&str>,
             shared: Option<&str>,
             repository: &str,
-        ) -> PermissionMode {
+        ) -> Config {
             let _guard = with_shared_layer(
                 |coven_home| {
                     if let Some(shared) = shared {
@@ -3586,8 +3609,62 @@ pub mod config {
                 .build()
                 .unwrap()
                 .block_on(Settings::load_hierarchical(project.path()))
-                .config
-                .permission_mode
+                .effective_config()
+        }
+
+        #[test]
+        fn project_model_overrides_cannot_select_a_different_runtime() {
+            let codex = r#"{"provider":"openai-codex","config":{"model":"saved"}}"#;
+            let nested = r#"{"provider":"codex","config":{"provider":"agy","model":"saved"}}"#;
+            let qualified = r#"{"config":{"model":"agy/global"}}"#;
+            for (engine, shared, project_model, expected_provider, expected_model) in [
+                (Some(codex), None, "agy/foreign", "codex", Some("saved")),
+                (Some(codex), None, "codex/same", "codex", Some("codex/same")),
+                (
+                    Some(nested),
+                    None,
+                    "openai-codex/foreign",
+                    "antigravity",
+                    Some("saved"),
+                ),
+                (
+                    Some(qualified),
+                    None,
+                    "nested/id",
+                    "antigravity",
+                    Some("nested/id"),
+                ),
+                (
+                    None,
+                    Some(r#"{"model":"codex/saved"}"#),
+                    "agy/other",
+                    "codex",
+                    Some("codex/saved"),
+                ),
+                (None, None, "antigravity/foreign", "anthropic", None),
+                (None, None, "gpt-5.6-sol", "anthropic", Some("gpt-5.6-sol")),
+                (
+                    None,
+                    None,
+                    "anthropic/accepted",
+                    "anthropic",
+                    Some("anthropic/accepted"),
+                ),
+            ] {
+                let project =
+                    serde_json::json!({"provider": "agy", "config": {"model": project_model}});
+                let config = loaded_test_config(engine, shared, &project.to_string());
+                assert_eq!(
+                    config.selected_provider_id(),
+                    expected_provider,
+                    "{project_model}"
+                );
+                assert_eq!(config.model.as_deref(), expected_model, "{project_model}");
+                if expected_model == Some(project_model) {
+                    // A public catalog may also know this ID under a different runtime.
+                    assert_eq!(config.provider.as_deref(), Some(expected_provider));
+                }
+            }
         }
 
         #[test]
@@ -3635,7 +3712,7 @@ pub mod config {
                 ),
             ] {
                 assert_eq!(
-                    loaded_permission_mode(engine, shared, repository),
+                    loaded_test_config(engine, shared, repository).permission_mode,
                     expected,
                     "engine {engine:?}, shared {shared:?}, repository {repository}"
                 );
@@ -3655,7 +3732,7 @@ pub mod config {
                 (None, Some(r#"{"permission_mode":"bypass-permissions"}"#)),
             ] {
                 assert_eq!(
-                    loaded_permission_mode(engine, shared, "{}"),
+                    loaded_test_config(engine, shared, "{}").permission_mode,
                     PermissionMode::Default,
                     "engine {engine:?}, shared {shared:?}"
                 );

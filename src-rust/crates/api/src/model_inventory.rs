@@ -64,6 +64,7 @@ impl ModelRegistry {
                             id: ModelId::new(id),
                             provider_id: ProviderId::new(provider),
                             name: name.to_owned(),
+                            provider_status: None,
                             context_window: 0,
                             max_output_tokens: 0,
                         },
@@ -84,28 +85,12 @@ impl ModelRegistry {
             {
                 continue;
             }
-            let mut model = match self.get(provider, id) {
-                Some(public) => {
-                    if !experimental && !public.status.is_listed_by_default() {
-                        continue;
-                    }
-                    let mut merged = public.clone();
-                    merged.info.name = info.name;
-                    if info.context_window != 0 {
-                        merged.info.context_window = info.context_window;
-                    }
-                    if info.max_output_tokens != 0 {
-                        merged.info.max_output_tokens = info.max_output_tokens;
-                    }
-                    merged
-                }
-                None => ModelEntry::from_discovery(info),
-            };
-            model.info.name.retain(|c| !c.is_control());
-            entries.push(InventoryEntry {
-                model,
-                availability,
-            });
+            if let Some(model) = self.merge_listed_model(info, experimental) {
+                entries.push(InventoryEntry {
+                    model,
+                    availability,
+                });
+            }
         }
         if availability == Availability::Unverified {
             entries.sort_by(|a, b| {
@@ -116,6 +101,32 @@ impl ModelRegistry {
             });
         }
         entries
+    }
+
+    fn merge_listed_model(&self, info: ModelInfo, experimental: bool) -> Option<ModelEntry> {
+        let mut model = match self.get(&info.provider_id, &info.id) {
+            Some(public) => {
+                let mut merged = public.clone();
+                if let Some(status) = info.provider_status {
+                    merged.status = status;
+                    merged.info.provider_status = Some(status);
+                }
+                merged.info.name = info.name;
+                if info.context_window != 0 {
+                    merged.info.context_window = info.context_window;
+                }
+                if info.max_output_tokens != 0 {
+                    merged.info.max_output_tokens = info.max_output_tokens;
+                }
+                merged
+            }
+            None => ModelEntry::from_discovery(info),
+        };
+        if !experimental && !model.status.is_listed_by_default() {
+            return None;
+        }
+        model.info.name.retain(|c| !c.is_control());
+        Some(model)
     }
 }
 
@@ -172,9 +183,47 @@ mod tests {
             id: id.into(),
             provider_id: provider.into(),
             name: format!("Model {id}"),
+            provider_status: None,
             context_window: 0,
             max_output_tokens: 0,
         }
+    }
+
+    #[test]
+    fn authenticated_lifecycle_precedes_public_status_when_listing_models() {
+        use crate::ModelStatus::{Active, Alpha, Deprecated};
+        let mut registry = ModelRegistry::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("public.json");
+        std::fs::write(&path, r#"{"anthropic":{"id":"anthropic","name":"Claude","models":{"was-active":{"id":"was-active","name":"Old name","status":"active"},"was-preview":{"id":"was-preview","name":"Old name","status":"alpha"}}}}"#).unwrap();
+        registry.load_cache(&path);
+
+        for (id, reported, effective, listed) in [
+            ("unknown", Some(Deprecated), Deprecated, false),
+            ("was-active", Some(Deprecated), Deprecated, false),
+            ("was-preview", Some(Active), Active, true),
+            ("was-preview", None, Alpha, false),
+            ("unknown", None, Active, true),
+        ] {
+            let mut info = advertised("anthropic", id);
+            info.provider_status = reported;
+            assert_eq!(
+                registry.merge_listed_model(info.clone(), false).is_some(),
+                listed,
+                "{id} {reported:?}"
+            );
+            let result = registry.merge_listed_model(info, true).unwrap();
+            assert_eq!(result.status, effective);
+            assert_eq!(result.info.provider_status, reported);
+            assert_eq!(
+                serde_json::to_value(&result).unwrap()["status"],
+                serde_json::to_value(effective).unwrap()
+            );
+        }
+        assert_eq!(
+            registry.get("anthropic", "was-preview").unwrap().status,
+            Alpha
+        );
     }
 
     #[test]
