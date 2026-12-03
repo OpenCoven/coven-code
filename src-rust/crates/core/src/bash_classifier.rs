@@ -212,12 +212,6 @@ impl Classifier {
                 self.redirects(&function.body.1, depth);
                 PipelineStage::default()
             }
-            ast::Command::ExtendedTest(test, redirects) => {
-                self.raise(BashRiskLevel::Low);
-                self.test_expr(&test.expr, depth);
-                self.redirects(redirects, depth);
-                PipelineStage::default()
-            }
         }
     }
 
@@ -320,6 +314,10 @@ impl Classifier {
             }
             ast::CompoundCommand::Coprocess(command) => {
                 result.merge(self.command(&command.body, next));
+            }
+            ast::CompoundCommand::ExtendedTest(test) => {
+                self.raise(BashRiskLevel::Low);
+                self.test_expr(&test.expr, next);
             }
         }
         result
@@ -444,7 +442,7 @@ impl Classifier {
                     None
                 }
                 word::WordPiece::BackquotedCommandSubstitution(script) => {
-                    self.script(&finish_backquoted_escapes(script), depth + 1);
+                    self.script(script, depth + 1);
                     result.expansive_target = true;
                     None
                 }
@@ -728,28 +726,6 @@ fn recursive_async_pipeline(name: &str, command: &ast::CompoundCommand) -> bool 
                 })
             })
     })
-}
-
-// brush-parser 0.4.0 already removes backslash before backtick, but retains
-// backslash-dollar and paired backslashes. Complete only those two parts of
-// Bash's legacy backtick phase, exactly once, before parsing its command body.
-// This is never applied to quoted literal pieces or decoded substitution output.
-fn finish_backquoted_escapes(script: &str) -> Cow<'_, str> {
-    if !script.contains(r"\$") && !script.contains(r"\\") {
-        return Cow::Borrowed(script);
-    }
-    let mut decoded = String::with_capacity(script.len());
-    let mut chars = script.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' && matches!(chars.peek(), Some('$' | '\\')) {
-            if let Some(escaped) = chars.next() {
-                decoded.push(escaped);
-            }
-        } else {
-            decoded.push(ch);
-        }
-    }
-    Cow::Owned(decoded)
 }
 
 // Decode only the literal ANSI-C word piece produced by the parser. Decoded
