@@ -5,6 +5,7 @@ on:
     paths:
       - 'src-rust/**'
       - 'scripts/test-headless-schemas.py'
+      - 'scripts/repeat-timing-tests.py'
       - 'scripts/run-coven-contract.py'
       - 'scripts/test-coven-contract-runner.py'
       - 'scripts/check-release-version.py'
@@ -20,6 +21,11 @@ on:
       - '.github/workflows/release-build.yml'
       - '.github/workflows/rust-ci.yml'
   workflow_dispatch:
+    inputs:
+      repeat_timing_tests:
+        description: Repeat the timing-sensitive fixtures in parallel processes on native runners
+        type: boolean
+        default: false
 
 concurrency:
   group: rust-ci-${{ github.ref }}
@@ -130,6 +136,16 @@ jobs:
         working-directory: src-rust
         run: cargo test --workspace --locked --quiet
 
+      - name: Repeat MCP timing tests
+        if: ${{ !cancelled() && inputs.repeat_timing_tests }}
+        run: |
+          python3 scripts/repeat-timing-tests.py mcp --attempts 300 --workers 4
+
+      - name: Repeat presentation timing tests
+        if: ${{ !cancelled() && inputs.repeat_timing_tests }}
+        run: |
+          python3 scripts/repeat-timing-tests.py parity --attempts 30 --workers 2
+
       # Allocation/work gates are serial because their counting allocator is
       # process-global. Wall-clock observations stay opt-in and are not CI gates.
       - name: Next transcript allocation regressions
@@ -179,6 +195,11 @@ jobs:
           export COVEN_CODE_HOME="$scratch/code"
           cargo test --package claurst-tools --locked workspace_scope::tests
           cargo test --package claurst --locked --test workspace_policy
+
+      - name: Repeat macOS scoped Stop timing tests
+        if: ${{ !cancelled() && inputs.repeat_timing_tests }}
+        run: |
+          python3 scripts/repeat-timing-tests.py stop --attempts 10 --workers 2
 
   coven-contract:
     name: Coven engine contract
@@ -254,6 +275,11 @@ jobs:
       - name: Test cancelled, timed-out and finished foreground commands
         working-directory: src-rust
         run: cargo test -p claurst-tools --locked --test foreground_windows
+
+      - name: Repeat Windows foreground and installer timing tests
+        if: ${{ !cancelled() && inputs.repeat_timing_tests }}
+        run: |
+          python scripts/repeat-timing-tests.py windows --attempts 5 --workers 2
 
       # Windows has no workspace sandbox, so a scoped launch must be refused
       # before any model request (#459). The Linux job covers this in its

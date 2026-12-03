@@ -269,7 +269,7 @@ tui_start() {
 
   local args=""
   if [ "$#" -gt 0 ]; then printf -v args ' %q' "$@"; fi
-  tui_type "$TUI_LAUNCH_PREFIX$COVEN_BIN$args"; tui_keys Enter
+  tui_type "$TUI_LAUNCH_PREFIX$COVEN_BIN$args${TUI_LAUNCH_SUFFIX:-}"; tui_keys Enter
 
   if wait_for "$TUI_BOOT_STRING" "$TUI_WAIT_TIMEOUT"; then
     return 0
