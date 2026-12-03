@@ -317,7 +317,7 @@ impl Classifier {
             }
             ast::CompoundCommand::ExtendedTest(test) => {
                 self.raise(BashRiskLevel::Low);
-                self.test_expr(&test.expr, next);
+                self.test_expr(&test.expr, depth);
             }
         }
         result
@@ -1603,6 +1603,24 @@ mod tests {
             classify_bash_command("echo '${UNSET:-$(rm -rf /)}'"),
             BashRiskLevel::Safe
         );
+    }
+
+    #[test]
+    fn extended_tests_visit_expressions_and_redirects() {
+        for (command, expected) in [
+            ("[[ hello == hello ]]", BashRiskLevel::Low),
+            ("[[ '$(rm -rf /)' == hello ]]", BashRiskLevel::Low),
+            ("[[ -n \"$(rm -rf /)\" ]]", BashRiskLevel::Critical),
+            ("[[ hello == \"$(rm -rf /)\" ]]", BashRiskLevel::Critical),
+            ("[[ hello == hello ]] > /etc/owned", BashRiskLevel::Medium),
+            (
+                "[[ hello == hello ]] > \"$(rm -rf /)\"",
+                BashRiskLevel::Critical,
+            ),
+            ("f() [[ -n \"$(rm -rf /)\" ]]; f", BashRiskLevel::Critical),
+        ] {
+            assert_eq!(classify_bash_command(command), expected, "{command}");
+        }
     }
 
     #[test]
