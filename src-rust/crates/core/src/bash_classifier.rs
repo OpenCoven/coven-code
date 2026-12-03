@@ -315,10 +315,6 @@ impl Classifier {
             ast::CompoundCommand::Coprocess(command) => {
                 result.merge(self.command(&command.body, next));
             }
-            ast::CompoundCommand::ExtendedTest(test) => {
-                self.raise(BashRiskLevel::Low);
-                self.test_expr(&test.expr, depth);
-            }
         }
         result
     }
