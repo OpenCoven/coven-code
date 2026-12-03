@@ -22,8 +22,12 @@ tc_quit() {
   # both markers so neither can match the text of the command that prints it.
   TUI_LAUNCH_SUFFIX=" && printf '%s%s\n' __TUI_ EXITED__" tui_start || { tui_stop; return 0; }
 
-  # First Ctrl+C is "cancel"; the second confirms quit.
-  tui_keys C-c; sleep 0.4
+  # The first press opens a two-second confirmation window.
+  tui_keys C-c
+  if ! wait_for "Press Ctrl+C again to exit" 2; then
+    _fail "First Ctrl+C shows the quit confirmation within 2s" "$(tui_capture)"
+    tui_stop; return 0
+  fi
   tui_keys C-c
 
   if ! wait_for "__TUI_EXITED__"; then

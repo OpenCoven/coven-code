@@ -59,6 +59,10 @@ def repeat_case(pool, args, name, command, success_line, cwd=None):
         with tempfile.TemporaryDirectory() as scratch:
             env = dict(os.environ, HOME=scratch, COVEN_CODE_HOME=scratch,
                        COVEN_HOME=scratch, COVEN_CAVE_HOME=scratch)
+            if os.name == "nt":
+                # CI invokes Python from PowerShell 7. Let Windows PowerShell
+                # discover its own built-in modules (including Get-FileHash).
+                env.pop("PSMODULEPATH", None)
             result = subprocess.run(command, env=env, cwd=cwd or scratch,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, errors="replace")

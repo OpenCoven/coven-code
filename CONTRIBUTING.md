@@ -80,7 +80,7 @@ On native Windows, run `python scripts/repeat-timing-tests.py windows --attempts
 | macOS scoped Stop | The shell writes the control file, receives Stop in the run's process group, is reaped and leaves the second file absent. |
 | Windows cleanup | Cancellation stops the active PowerShell ticker and its grandchild in their respective cases. Ordinary background completion preserves exit code 3 and leaves the intended detached child running. |
 | Windows installer | A redirect reaches a slow body, the production download times out, and the installation fixture observes cleanup. |
-| Terminal quit | Double Ctrl+C returns control to the shell. The separate raw-PTY checks verify keyboard restoration in Classic and Next. |
+| Terminal quit | The first Ctrl+C displays the confirmation. The second returns control to a shell that executes a fresh command. The separate raw-PTY checks verify keyboard restoration in Classic and Next. |
 
 For terminal quit, build the engine with `(cd src-rust && cargo build --locked -p claurst)`, then run each size against that binary. The terminal harness prints the assertions and final counts. Its README describes the scratch settings and captured panes.
 

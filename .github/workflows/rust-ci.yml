@@ -136,10 +136,14 @@ jobs:
         working-directory: src-rust
         run: cargo test --workspace --locked --quiet
 
-      - name: Repeat MCP and presentation timing tests
-        if: inputs.repeat_timing_tests
+      - name: Repeat MCP timing tests
+        if: ${{ !cancelled() && inputs.repeat_timing_tests }}
         run: |
           python3 scripts/repeat-timing-tests.py mcp --attempts 300 --workers 4
+
+      - name: Repeat presentation timing tests
+        if: ${{ !cancelled() && inputs.repeat_timing_tests }}
+        run: |
           python3 scripts/repeat-timing-tests.py parity --attempts 30 --workers 2
 
       # Allocation/work gates are serial because their counting allocator is
@@ -193,7 +197,7 @@ jobs:
           cargo test --package claurst --locked --test workspace_policy
 
       - name: Repeat macOS scoped Stop timing tests
-        if: inputs.repeat_timing_tests
+        if: ${{ !cancelled() && inputs.repeat_timing_tests }}
         run: |
           python3 scripts/repeat-timing-tests.py stop --attempts 10 --workers 2
 
@@ -273,7 +277,7 @@ jobs:
         run: cargo test -p claurst-tools --locked --test foreground_windows
 
       - name: Repeat Windows foreground and installer timing tests
-        if: inputs.repeat_timing_tests
+        if: ${{ !cancelled() && inputs.repeat_timing_tests }}
         run: |
           python scripts/repeat-timing-tests.py windows --attempts 5 --workers 2
 

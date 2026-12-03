@@ -199,6 +199,13 @@ async fn check_cancel(shell: Shell, ticker: Ticker) {
         "the {ticker:?} loop kept running after the call was cancelled ({shell:?}): \
          {stopped} ticks at the cancel, {settled} 3 s later, {later} 6 s later"
     );
+    // Both tickers run for 60 passes. Check after observing the stopped count so
+    // a stall anywhere around abort cannot turn natural completion into a pass.
+    assert!(
+        later <= 50,
+        "too late to verify {shell:?} {ticker:?} cancellation on this runner: \
+         observed {later} of 60 ticks, need at least 10 remaining"
+    );
 }
 
 async fn check_timeout(shell: Shell, ticker: Ticker) {
