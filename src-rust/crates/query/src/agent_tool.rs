@@ -193,15 +193,6 @@ async fn supervise_background<Q, C>(
     }
 }
 
-fn build_model_registry() -> ModelRegistry {
-    let mut registry = ModelRegistry::new();
-    if let Some(cache_dir) = dirs::cache_dir() {
-        let cache_path = cache_dir.join("coven-code").join("models_dev.json");
-        registry.load_cache(&cache_path);
-    }
-    registry
-}
-
 fn resolve_subagent_model(params: &AgentInput, ctx: &ToolContext) -> String {
     let base_model = params
         .model
@@ -363,7 +354,7 @@ impl AgentTool {
                 ..Default::default()
             },
         );
-        let model_registry = Arc::new(build_model_registry());
+        let model_registry = Arc::new(ModelRegistry::cached());
 
         // Build the tool list for the sub-agent.
         // Always exclude AgentTool itself to prevent unbounded recursion.
@@ -721,7 +712,7 @@ pub fn init_team_swarm_runner() {
                         ..Default::default()
                     },
                 );
-                let model_registry = Arc::new(build_model_registry());
+                let model_registry = Arc::new(ModelRegistry::cached());
 
                 // Build the tool list, filtering to the allowlist if provided.
                 let all = claurst_tools::all_tools();

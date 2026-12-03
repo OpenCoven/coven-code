@@ -710,7 +710,6 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
- "xxhash-rust",
 ]
 
 [[package]]
@@ -746,7 +745,9 @@ dependencies = [
  "async-stream",
  "async-trait",
  "bytes",
+ "chrono",
  "claurst-core",
+ "dirs",
  "futures",
  "parking_lot",
  "reqwest",
@@ -755,7 +756,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "which",
  "xxhash-rust",

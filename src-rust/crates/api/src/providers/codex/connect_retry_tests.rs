@@ -210,23 +210,15 @@ async fn refusal_after_redirect_never_replays_original_post() {
     assert_eq!(routes.attempts.load(Ordering::SeqCst), 1);
 }
 
-struct BackoffObserver(Arc<tokio::sync::Notify>);
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for BackoffObserver {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        let meta = event.metadata();
-        if meta.target() == "claurst_api::providers::codex"
-            && meta.fields().field("retries").is_some()
-        {
-            self.0.notify_one();
-        }
-    }
+// Only the send future under test signals this observer. Other tests may
+// enter the same retry branch concurrently.
+tokio::task_local! {
+    pub(super) static BACKOFF_STARTED: Arc<tokio::sync::Notify>;
 }
 
 #[tokio::test]
 async fn cancellation_and_goal_exhaustion_during_backoff_prevent_second_send() {
     use claurst_core::goal::GoalStore;
-    use tracing_subscriber::prelude::*;
     for cancel in [true, false] {
         let (provider, routes, listener) = fixture(1).await;
         let dir = tempfile::tempdir().unwrap();
@@ -234,15 +226,16 @@ async fn cancellation_and_goal_exhaustion_during_backoff_prevent_second_send() {
         store.set_goal("s", "fixture", Some(1)).unwrap();
         let turn = store.capture_active_goal("s").unwrap().unwrap();
         let observed = Arc::new(tokio::sync::Notify::new());
-        let subscriber = tracing_subscriber::registry().with(BackoffObserver(observed.clone()));
-        let _guard = tracing::subscriber::set_default(subscriber);
         let dispatch = ModelDispatch::default();
         {
-            let send = dispatch.scope(provider.create_message_stream_for_goal(
-                request(),
-                Some(&turn),
-                GoalTurnPermission::Work,
-            ));
+            let send = BACKOFF_STARTED.scope(
+                observed.clone(),
+                dispatch.scope(provider.create_message_stream_for_goal(
+                    request(),
+                    Some(&turn),
+                    GoalTurnPermission::Work,
+                )),
+            );
             tokio::pin!(send);
             tokio::select! {
                 _ = &mut send => panic!("send ended before entering backoff"),

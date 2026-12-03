@@ -9,8 +9,7 @@
 // Token refresh: if `expires_at` is in the past we POST to the OpenAI token
 //   endpoint with `grant_type=refresh_token` before making the request.
 //
-// Model list: static — the Codex endpoint does not expose a /models route,
-//   so we use the `CODEX_MODELS` constant from `claurst-core`.
+// Model discovery uses the same ChatGPT account as Responses requests.
 
 use parking_lot::Mutex;
 use std::cell::Cell;
@@ -22,9 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_stream::stream;
 use async_trait::async_trait;
-use claurst_core::codex_oauth::{
-    CODEX_API_ENDPOINT, CODEX_MODELS, CODEX_TOKEN_URL, DEFAULT_CODEX_MODEL,
-};
+use claurst_core::codex_oauth::{CODEX_API_ENDPOINT, CODEX_TOKEN_URL, DEFAULT_CODEX_MODEL};
 use claurst_core::goal::{GoalTurn, GoalTurnPermission};
 use claurst_core::oauth_config::{get_codex_tokens, save_codex_tokens, CodexTokens};
 use claurst_core::provider_id::{ModelId, ProviderId};
@@ -161,6 +158,12 @@ impl CodexProvider {
             return Self::from_profile(id);
         }
         let tokens = get_codex_tokens()?;
+        // Reading the legacy token file migrates it to a named profile. Bind
+        // refreshes to that profile even if a different account is selected later.
+        let migrated = claurst_core::accounts::AccountRegistry::load();
+        if let Some(id) = migrated.active(claurst_core::accounts::PROVIDER_CODEX) {
+            return Self::from_profile(id);
+        }
         if tokens.access_token.is_empty() {
             return None;
         }
@@ -503,6 +506,8 @@ impl CodexProvider {
                 ?delay,
                 "Retrying Codex connection before model delivery"
             );
+            #[cfg(test)]
+            let _ = connect_retry_tests::BACKOFF_STARTED.try_with(|started| started.notify_one());
             tokio::time::sleep(delay).await;
         }
     }
@@ -1073,35 +1078,64 @@ impl LlmProvider for CodexProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        let models = CODEX_MODELS
-            .iter()
-            .map(|(id, name)| ModelInfo {
-                id: ModelId::new(*id),
+        #[derive(serde::Deserialize)]
+        struct Catalog {
+            models: Vec<CatalogModel>,
+        }
+        #[derive(serde::Deserialize)]
+        struct CatalogModel {
+            slug: String,
+            display_name: String,
+            visibility: String,
+            #[serde(default)]
+            priority: i32,
+            context_window: Option<u32>,
+            max_context_window: Option<u32>,
+            max_output_tokens: Option<u32>,
+        }
+        const MODELS_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/models";
+        // The backend gates catalog entries on the Codex client protocol version.
+        // This adapter consumes the catalog schema from openai/codex 0.173.0.
+        const CATALOG_PROTOCOL_VERSION: &str = "0.173.0";
+
+        #[cfg(not(test))]
+        let endpoint = MODELS_ENDPOINT;
+        #[cfg(test)]
+        let endpoint = self
+            .test_endpoints
+            .as_ref()
+            .and_then(|(_, responses)| responses.strip_suffix("/responses"))
+            .map(|base| format!("{base}/models"))
+            .unwrap_or_else(|| MODELS_ENDPOINT.to_owned());
+
+        let token = self.access_token().await?;
+        let req = self
+            .http_client
+            .get(endpoint)
+            .query(&[("client_version", CATALOG_PROTOCOL_VERSION)]);
+        let req = self.codex_headers(req, &token, self.account_id().as_deref());
+        let mut catalog: Catalog = crate::providers::http_util::read_model_catalog(req)
+            .await
+            .map_err(|error| ProviderError::Other {
+                provider: self.id.clone(),
+                message: error.to_string(),
+                status: None,
+                body: None,
+            })?;
+        catalog.models.retain(|m| m.visibility == "list");
+        catalog.models.sort_by_key(|m| m.priority);
+        Ok(catalog
+            .models
+            .into_iter()
+            .map(|m| ModelInfo {
+                id: ModelId::new(m.slug),
                 provider_id: self.id.clone(),
-                name: name.to_string(),
-                context_window: match *id {
-                    // Codex backend window for the GPT-5.6 family, per the
-                    // upstream models.json catalog (openai/codex models-manager).
-                    "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => 372_000,
-                    "gpt-5.5" | "gpt-5.4" => 1_050_000,
-                    "gpt-5.4-mini" | "gpt-5.3-codex" | "gpt-5.2-codex" | "gpt-5.1-codex"
-                    | "gpt-5.1-codex-mini" | "gpt-5.1-codex-max" | "gpt-5.2" | "gpt-5-codex"
-                    | "gpt-5-mini" => 400_000,
-                    "gpt-5.3-codex-spark" => 128_000,
-                    "gpt-4.1" => 128_000,
-                    "o4-mini" => 200_000,
-                    _ => 128_000,
-                },
-                max_output_tokens: match *id {
-                    "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => 128_000,
-                    "gpt-5.5" | "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.3-codex" | "gpt-5.2-codex"
-                    | "gpt-5.1-codex" | "gpt-5.1-codex-mini" | "gpt-5.1-codex-max" | "gpt-5.2"
-                    | "gpt-5-codex" | "gpt-5-mini" => 128_000,
-                    _ => 32_768,
-                },
+                name: m.display_name,
+                provider_status: None,
+                context_window: m.context_window.or(m.max_context_window).unwrap_or(0),
+                max_output_tokens: m.max_output_tokens.unwrap_or(0),
             })
-            .collect();
-        Ok(models)
+            .collect())
     }
 
     async fn health_check(&self) -> Result<ProviderStatus, ProviderError> {
@@ -1133,6 +1167,119 @@ impl LlmProvider for CodexProvider {
             caching: false,
             structured_output: false,
             system_prompt_style: SystemPromptStyle::SystemMessage,
+        }
+    }
+}
+
+#[cfg(test)]
+mod model_catalog_tests {
+    use super::*;
+    use crate::providers::http_util::catalog_fixture;
+
+    #[test]
+    fn legacy_catalog_refresh_is_bound_to_the_migrated_account() {
+        const NAME: &str = "providers::codex::model_catalog_tests::legacy_catalog_refresh_is_bound_to_the_migrated_account";
+        const CHILD: &str = "COVEN_CODE_MODEL_CATALOG_MIGRATION_TEST";
+        if std::env::var(CHILD).as_deref() != Ok(NAME) {
+            let directory = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, NAME)
+                .env("COVEN_CODE_HOME", directory.path())
+                .env("HOME", directory.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let home = claurst_core::config::config_home();
+        let legacy = home.join("codex_tokens.json");
+        std::fs::write(&legacy, r#"{"access_token":"fixture-one","refresh_token":"refresh-one","account_id":"first","expires_at":1}"#).unwrap();
+        let mut provider = CodexProvider::from_stored().unwrap();
+        assert!(!legacy.exists());
+        assert_eq!(provider.profile_id.as_deref(), Some("first"));
+        let second = CodexTokens {
+            access_token: "fixture-two".into(),
+            account_id: Some("second".into()),
+            ..Default::default()
+        };
+        claurst_core::oauth_config::save_codex_tokens_and_register(&second, None).unwrap();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (base, requests) = catalog_fixture(vec![
+                    (200, r#"{"access_token":"renewed-one","expires_in":3600}"#),
+                    (200, r#"{"models":[]}"#),
+                ])
+                .await;
+                provider.test_endpoints =
+                    Some((format!("{base}/refresh"), format!("{base}/responses")));
+                assert!(provider.list_models().await.unwrap().is_empty());
+                let requests = requests.await.unwrap();
+                assert!(requests[0].starts_with("POST /refresh "));
+                let headers = requests[1].to_lowercase();
+                assert!(headers.contains("chatgpt-account-id: first\r\n"));
+                assert!(headers.contains("authorization: bearer renewed-one\r\n"));
+            });
+        let first = claurst_core::oauth_config::load_codex_tokens_for_profile("first").unwrap();
+        assert_eq!(first.access_token, "renewed-one");
+        assert_eq!(get_codex_tokens().unwrap().access_token, "fixture-two");
+    }
+
+    #[tokio::test]
+    async fn selects_only_visible_models_for_the_account_sending_requests() {
+        let catalog = r#"{"models":[{"slug":"hidden-old","display_name":"Hidden","visibility":"hide"},{"slug":"later","display_name":"Later","visibility":"list","priority":2,"max_context_window":250000},{"slug":"new-subscription-only","display_name":"New","priority":1,"visibility":"list","supported_in_api":false,"context_window":150000}]}"#;
+        let (base, requests) = catalog_fixture(vec![
+            (200, catalog),
+            (200, r#"{"models":[]}"#),
+            (403, "private-provider-body"),
+        ])
+        .await;
+        for (i, token, account) in [
+            (0, "token-one", "acct-one"),
+            (1, "token-two", "acct-two"),
+            (2, "token-three", "acct-three"),
+        ] {
+            let mut provider = CodexProvider::new(CodexTokens {
+                access_token: token.into(),
+                account_id: Some(account.into()),
+                ..Default::default()
+            })
+            .unwrap();
+            provider.test_endpoints =
+                Some((format!("{base}/refresh"), format!("{base}/responses")));
+            let result = provider.list_models().await;
+            match i {
+                0 => {
+                    let models = result.unwrap();
+                    assert_eq!(
+                        models.iter().map(|m| &*m.id).collect::<Vec<_>>(),
+                        ["new-subscription-only", "later"]
+                    );
+                    assert_eq!(models[0].context_window, 150000);
+                    assert_eq!(models[1].context_window, 250000);
+                    assert_eq!(models[0].max_output_tokens, 0);
+                }
+                1 => assert!(result.unwrap().is_empty()),
+                _ => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("403"));
+                    assert!(!error.contains("private-provider-body"));
+                }
+            }
+        }
+        for (request, account) in requests.await.unwrap().iter().zip(["one", "two", "three"]) {
+            assert!(request.starts_with("GET /models?client_version=0.173.0 "));
+            let headers = request.to_lowercase();
+            assert!(headers.contains(&format!("chatgpt-account-id: acct-{account}\r\n")));
+            assert!(headers.contains(&format!("authorization: bearer token-{account}\r\n")));
         }
     }
 }

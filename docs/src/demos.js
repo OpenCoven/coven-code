@@ -366,6 +366,7 @@ export function registerDemos(Alpine) {
       items: [
         { id: 'anthropic', category: 'Cloud', desc: 'Claude. ANTHROPIC_API_KEY for direct Messages API; otherwise the local claude CLI owns authentication.', keywords: 'claude opus sonnet haiku api key cli' },
         { id: 'codex', category: 'Cloud', desc: 'OpenAI Codex through ChatGPT OAuth. Sign in with coven-code codex login; no standalone API key.', keywords: 'openai chatgpt oauth gpt login' },
+        { id: 'antigravity', category: 'Cloud', desc: 'Google Antigravity through the local agy CLI. Sign in with agy acp --login and list models with agy models.', keywords: 'google gemini antigravity agy cli login' },
       ],
     })
   );

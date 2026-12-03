@@ -21,3 +21,9 @@ Failure to open an explicitly requested log stops startup with its directory in 
 When a Codex model request fails, the error includes the transport cause. An initial connection refusal, connect timeout, or unreachable host or network can recover automatically. The engine retries up to five times with jittered exponential backoff starting at one second. Stop cancels the pending retry. If the error persists, check the host or proxy named in your network configuration.
 
 A connection lost after sending the request leaves delivery uncertain. The engine reports the failure without resending the prompt. If an accepted stream ends early or stays silent for 45 seconds, the turn ends with an error. The transcript retains any partial output. Review it before deciding whether to send another turn. On a Codex setup without an Anthropic client, WebFetch can still extract plain text from HTML.
+
+## Model discovery
+
+Run `coven-code models <provider> --refresh --json` to inspect the selected provider. Check stderr for discovery or refresh errors. The `availability` field distinguishes a model advertised by the account from a public fallback. If the refresh fails, verify the catalog URL or pin and retry. The engine keeps the previous valid public snapshot.
+
+For Antigravity, run `agy --version` and `agy models` in the same terminal. If Google requests login, run `agy acp --login`, finish the exchange in the CLI and rerun `agy models`. When using `COVEN_CODE_AGY_BIN`, run those checks with that exact executable. Copy a selector from its list and test a small text turn with `coven-code --provider antigravity --model "<selector>" --print "Reply OK"`. [Google CLI authentication](https://antigravity.google/docs/ide/extensions/acp)

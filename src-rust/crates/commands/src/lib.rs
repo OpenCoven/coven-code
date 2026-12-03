@@ -406,8 +406,9 @@ pub trait SlashCommand: Send + Sync {
 
 fn stripped_model_for_provider<'a>(provider_id: &str, model_id: &'a str) -> &'a str {
     model_id
-        .strip_prefix(&format!("{provider_id}/"))
-        .unwrap_or(model_id)
+        .split_once('/')
+        .filter(|(prefix, _)| claurst_core::ProviderId::canonical(prefix) == provider_id)
+        .map_or(model_id, |(_, id)| id)
 }
 
 fn canonical_model_for_provider(provider_id: &str, model_id: &str) -> String {
@@ -435,7 +436,7 @@ fn provider_lookup_ids(provider_id: &str) -> Vec<&str> {
 
 fn resolve_fast_model_id(config: &Config) -> String {
     let provider_id = config.selected_provider_id();
-    let registry = claurst_api::ModelRegistry::new();
+    let registry = claurst_api::ModelRegistry::cached();
 
     provider_lookup_ids(provider_id)
         .into_iter()
@@ -447,30 +448,19 @@ fn resolve_fast_model_id(config: &Config) -> String {
 
 async fn provider_for_config(
     config: &Config,
+    model_id: &str,
 ) -> Option<std::sync::Arc<dyn claurst_api::LlmProvider>> {
-    let anthropic_auth = config.resolve_anthropic_auth_async().await;
-    let registry = claurst_api::ProviderRegistry::from_config(
-        config,
-        claurst_api::client::ClientConfig {
-            api_key: anthropic_auth
-                .as_ref()
-                .map(|(credential, _)| credential.clone())
-                .unwrap_or_default(),
-            api_base: config.resolve_anthropic_api_base(),
-            use_bearer_auth: anthropic_auth
-                .as_ref()
-                .is_some_and(|(_, use_bearer)| *use_bearer),
-            ..Default::default()
-        },
-    );
-
-    provider_lookup_ids(config.selected_provider_id())
-        .into_iter()
-        .find_map(|lookup_id| {
-            registry
-                .get(&claurst_core::ProviderId::new(lookup_id))
-                .cloned()
-        })
+    let provider = config.selected_provider_id();
+    if !config.allows_provider_model(provider, Some(model_id)) {
+        return None;
+    }
+    let allow_delegation =
+        !config.hosted_review_enabled() && !claurst_tools::workspace_scope::active();
+    if provider == claurst_core::ProviderId::ANTHROPIC {
+        return claurst_api::registry::anthropic_provider_for_config(config, allow_delegation)
+            .await;
+    }
+    claurst_api::registry::runtime_provider_for_with_delegation(provider, allow_delegation)
 }
 
 fn utf8_byte_prefix(text: &str, max_bytes: usize) -> &str {
@@ -1017,15 +1007,14 @@ impl SlashCommand for ModelCommand {
     fn help(&self) -> &str {
         "Usage: /model [<model-id>]\n\n\
          Without arguments, opens the model picker for the active provider.\n\n\
-         With a model ID, switches to that model. Accepts a bare Claude model\n\
-         name (e.g. claude-sonnet-4-6) or, for Codex, the provider-prefixed\n\
-         form codex/<model>. Coven dispatches to two providers: Anthropic\n\
-         (Claude) and Codex.\n\n\
+         An explicit model ID does not need to appear in the catalog. Use the active provider or\n\
+         select a runtime with anthropic/<model>, codex/<model>, or antigravity/<model>.\n\n\
          Examples:\n\
            /model                       — open the model picker\n\
            /model claude-sonnet-4-6     — switch to Claude Sonnet 4.6\n\
            /model claude-haiku-4-5      — switch to Claude Haiku 4.5\n\
-           /model codex/gpt-5.6-sol     — switch to Codex (requires codex login)"
+           /model codex/gpt-5.6-sol     — switch to Codex (requires codex login)\n\
+           /model agy/<model-id>        — use the local Antigravity CLI"
     }
 
     async fn execute(&self, args: &str, ctx: &mut CommandContext) -> CommandResult {
@@ -1048,9 +1037,14 @@ impl SlashCommand for ModelCommand {
             };
             let mut new_config = ctx.config.clone();
             new_config.model = Some(model_str.clone());
-            if let Some((provider, _)) = model_str.split_once('/') {
-                new_config.provider = Some(provider.to_string());
+            let (provider, id) = claurst_core::ProviderId::split_model(&model_str)
+                .unwrap_or_else(|| (ctx.config.selected_provider_id(), &model_str));
+            if !ctx.config.allows_provider_model(provider, Some(id)) {
+                return CommandResult::Error(format!(
+                    "Model {provider}/{id} is disabled by the provider configuration."
+                ));
             }
+            new_config.provider = Some(provider.to_owned());
             CommandResult::ConfigChangeMessage(new_config, confirmation)
         }
     }
@@ -4045,8 +4039,12 @@ impl SlashCommand for ReviewCommand {
         // ------------------------------------------------------------------
         // 3. Call the LLM for a structured PR review
         // ------------------------------------------------------------------
-        let model = ctx.config.effective_model().to_string();
-        let provider = match provider_for_config(&ctx.config).await {
+        let model = stripped_model_for_provider(
+            ctx.config.selected_provider_id(),
+            ctx.config.effective_model(),
+        )
+        .to_owned();
+        let provider = match provider_for_config(&ctx.config, &model).await {
             Some(provider) => provider,
             None => {
                 return CommandResult::Error(
@@ -6333,7 +6331,8 @@ impl SlashCommand for RenameCommand {
             );
         }
 
-        let provider = match provider_for_config(&ctx.config).await {
+        let rename_model = resolve_fast_model_id(&ctx.config);
+        let provider = match provider_for_config(&ctx.config, &rename_model).await {
             Some(provider) => provider,
             None => {
                 return CommandResult::Error(
@@ -6343,7 +6342,6 @@ impl SlashCommand for RenameCommand {
                 );
             }
         };
-        let rename_model = resolve_fast_model_id(&ctx.config);
 
         let system_prompt = "Generate a short kebab-case name (2-4 words) that captures the \
             main topic of this conversation. Use lowercase words separated by hyphens. \
@@ -9001,7 +8999,7 @@ impl SlashCommand for ProvidersCommand {
     }
 
     async fn execute(&self, _args: &str, _ctx: &mut CommandContext) -> CommandResult {
-        let registry = claurst_api::ModelRegistry::new();
+        let registry = claurst_api::ModelRegistry::cached();
         let all = registry.list_all();
 
         if all.is_empty() {
