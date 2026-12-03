@@ -45,6 +45,7 @@ pub mod registry;
 pub mod providers;
 
 // Model Registry (Phase 3).
+pub mod model_inventory;
 pub mod model_registry;
 
 // Provider-aware error handling (Phase 6).
@@ -414,7 +415,26 @@ pub struct AvailableModel {
     pub id: String,
     pub display_name: Option<String>,
     /// Unix timestamp of when the model was created (seconds).
+    #[serde(default, deserialize_with = "model_timestamp")]
     pub created_at: Option<i64>,
+    pub max_input_tokens: Option<u32>,
+    pub max_tokens: Option<u32>,
+    pub lifecycle: Option<String>,
+}
+
+fn model_timestamp<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Timestamp {
+        Seconds(i64),
+        Date(chrono::DateTime<chrono::FixedOffset>),
+    }
+    Ok(
+        Option::<Timestamp>::deserialize(de)?.map(|value| match value {
+            Timestamp::Seconds(seconds) => seconds,
+            Timestamp::Date(date) => date.timestamp(),
+        }),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -768,37 +788,59 @@ pub mod client {
 
         /// Fetch available models from `GET /v1/models`.
         ///
-        /// Returns a list of models the current API key has access to.
-        /// Falls back gracefully: returns an empty `Vec` on any error so
-        /// callers can fall back to the hardcoded default list instead of
-        /// surfacing an error.
+        /// Follows the provider's cursor until the complete listing is available.
         pub async fn fetch_available_models(&self) -> anyhow::Result<Vec<crate::AvailableModel>> {
-            let url = format!("{}/v1/models", self.config.api_base);
-
-            let mut req = self
-                .http
-                .get(&url)
-                .header("anthropic-version", &self.config.api_version)
-                .header("content-type", "application/json");
-            if self.config.use_bearer_auth {
-                req = req.header("Authorization", format!("Bearer {}", self.config.api_key));
-            } else {
-                req = req.header("x-api-key", &self.config.api_key);
-            }
-
-            let resp = req.send().await?;
-
-            if !resp.status().is_success() {
-                anyhow::bail!("models endpoint returned {}", resp.status());
-            }
-
             #[derive(serde::Deserialize)]
             struct ModelsResponse {
                 data: Vec<crate::AvailableModel>,
+                has_more: bool,
+                last_id: Option<String>,
             }
 
-            let body: ModelsResponse = resp.json().await?;
-            Ok(body.data)
+            // This request carries a secret even on the x-api-key path. Keep
+            // redirects from replaying that header to a different origin.
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
+            let url = format!("{}/v1/models", self.config.api_base.trim_end_matches('/'));
+            let mut models = Vec::new();
+            let mut cursors = std::collections::HashSet::new();
+            let mut after = None;
+            for _ in 0..32 {
+                let mut req = http
+                    .get(&url)
+                    .header("anthropic-version", &self.config.api_version)
+                    .query(&[("limit", "1000")]);
+                if let Some(cursor) = &after {
+                    req = req.query(&[("after_id", cursor)]);
+                }
+                req = if self.config.use_bearer_auth {
+                    req.bearer_auth(&self.config.api_key)
+                        .header("anthropic-beta", self.anthropic_beta_header())
+                } else {
+                    req.header("x-api-key", &self.config.api_key)
+                };
+                let page: ModelsResponse =
+                    crate::providers::http_util::read_model_catalog(req).await?;
+                models.extend(
+                    page.data
+                        .into_iter()
+                        .filter(|m| m.lifecycle.as_deref() != Some("retired")),
+                );
+                if !page.has_more {
+                    return Ok(models);
+                }
+                let cursor = page
+                    .last_id
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("models response omitted the next cursor"))?;
+                anyhow::ensure!(
+                    cursors.insert(cursor.clone()),
+                    "models response repeated a cursor"
+                );
+                after = Some(cursor);
+            }
+            anyhow::bail!("models response exceeded the pagination limit")
         }
 
         // ---- Internal helpers --------------------------------------------

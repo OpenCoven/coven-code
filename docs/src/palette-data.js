@@ -116,6 +116,7 @@ export const STATIC_PALETTE_ITEMS = [
   ...row('Provider', [
     ['anthropic', 'Cloud', 'Claude: Anthropic API key or locally authenticated claude CLI.'],
     ['codex', 'Cloud', 'OpenAI Codex: ChatGPT OAuth via coven-code codex login.'],
+    ['antigravity', 'Cloud', 'Google Antigravity models through the signed-in agy CLI.'],
   ], '#providers'),
 
   // ---- Hook events ----------------------------------------------------

@@ -250,28 +250,33 @@ fn import_config_picker_items() -> Vec<SelectItem> {
 }
 
 fn provider_picker_items() -> Vec<SelectItem> {
-    let has_claude_cli = claurst_api::providers::claude_cli::resolve_claude_binary().is_some();
-    vec![
-        SelectItem {
-            id: "anthropic-cli".into(),
-            title: "Claude CLI".into(),
-            description: "Run turns through the local claude binary; auth stays in Claude Code"
-                .into(),
-            category: "Claude".into(),
-            kind: SelectItemKind::Action,
-            keywords: Vec::new(),
-            badge: has_claude_cli.then(|| "LOCAL".into()),
-        },
-        SelectItem {
-            id: "openai-codex".into(),
-            title: "Codex CLI".into(),
-            description: "Sign in with Codex CLI login".into(),
-            category: "Codex".into(),
-            kind: SelectItemKind::Action,
-            keywords: Vec::new(),
-            badge: None,
-        },
-    ]
+    crate::onboarding_dialog::PROVIDER_ENTRIES
+        .iter()
+        .map(|entry| {
+            let local = match entry.id {
+                "anthropic-cli" => {
+                    claurst_api::providers::claude_cli::resolve_claude_binary().is_some()
+                }
+                claurst_core::ProviderId::ANTIGRAVITY => {
+                    claurst_api::providers::AntigravityProvider::is_installed()
+                }
+                _ => false,
+            };
+            SelectItem {
+                id: entry.id.into(),
+                title: entry.title.into(),
+                description: entry.description.into(),
+                category: entry.name.into(),
+                kind: SelectItemKind::Action,
+                keywords: if entry.id == claurst_core::ProviderId::ANTIGRAVITY {
+                    vec!["agy".into(), "gemini".into()]
+                } else {
+                    Vec::new()
+                },
+                badge: local.then(|| "LOCAL".into()),
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -735,6 +740,7 @@ pub struct App {
     pub scope_views: std::collections::HashMap<String, crate::application::ScopeView>,
     /// A session the browser asked to resume; the loop performs it.
     pub pending_resume: Option<String>,
+    pub pending_handoff: Option<crate::handoff::HandoffRequest>,
     /// The current view was saved by a resume request still in flight.
     resume_saved_view: bool,
     /// Permission decisions by tool use id (true = allowed).
@@ -1001,7 +1007,7 @@ pub struct App {
     /// /model picker opens.  Drained each frame so models appear as soon as
     /// the fetch completes.
     pub model_fetch_rx:
-        Option<tokio::sync::mpsc::Receiver<Result<Vec<crate::model_picker::ModelEntry>, ()>>>,
+        Option<tokio::sync::mpsc::Receiver<Result<Option<Vec<claurst_api::ModelInfo>>, String>>>,
     /// Receiver for `UserQuestionEvent`s produced by the AskUserQuestion tool.
     /// When a question arrives, `ask_user_dialog` is populated and shown.
     pub user_question_rx:
@@ -1377,6 +1383,7 @@ impl App {
             ownership: crate::application::SessionOwnership::default(),
             scope_views: std::collections::HashMap::new(),
             pending_resume: None,
+            pending_handoff: None,
             resume_saved_view: false,
             permission_decisions: std::collections::HashMap::new().into(),
             queued_approvals: Vec::new().into(),
@@ -1452,16 +1459,7 @@ impl App {
             device_auth_pending: None,
             pending_provider_refresh: false,
             provider_registry: None,
-            model_registry: {
-                let mut reg = claurst_api::ModelRegistry::new();
-                // Try to load cached models.dev data from disk.
-                let cache_path = dirs::cache_dir()
-                    .unwrap_or_else(|| std::path::PathBuf::from("."))
-                    .join("coven-code")
-                    .join("models.json");
-                reg.load_cache(&cache_path);
-                reg
-            },
+            model_registry: claurst_api::ModelRegistry::cached(),
             model_picker_fetch_pending: false,
             model_picker_provider_id: None,
             session_list_pending: false,
@@ -1946,17 +1944,13 @@ impl App {
         let provider_id = claurst_api::registry::canonical_provider_id(provider_id);
         self.dismiss_error_notifications();
 
-        let cache_path = dirs::cache_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("coven-code")
-            .join("models.json");
-        if cache_path.exists() {
-            self.model_registry.load_cache(&cache_path);
-        }
-
+        self.model_registry = claurst_api::ModelRegistry::cached();
+        self.model_fetch_rx = None;
         let models = crate::model_picker::models_for_provider_from_registry(
             provider_id,
             &self.model_registry,
+            None,
+            &self.config,
         );
         self.model_picker.set_models(models);
         self.model_picker.loading_models = true;
@@ -1997,7 +1991,9 @@ impl App {
         let picker_title = provider_name.clone();
         self.fast_mode = false;
         self.set_provider_default(provider_id.clone());
-        self.persist_provider_and_model();
+        if !self.persist_provider_and_model() {
+            return;
+        }
         self.has_credentials = true;
         self.status_message = Some(format!(
             "{} {}. Choose a model to start.",
@@ -2030,6 +2026,14 @@ impl App {
                     "Connected to",
                 );
             }
+            claurst_core::ProviderId::ANTIGRAVITY => {
+                if !claurst_api::providers::AntigravityProvider::is_installed() {
+                    self.status_message =
+                        Some("Install the Antigravity CLI and run agy to sign in.".into());
+                    return;
+                }
+                self.activate_provider(selected.id, selected.title, "Using");
+            }
             "codex" | "openai-codex" => {
                 self.device_auth_dialog
                     .open("openai-codex".into(), selected.title.clone());
@@ -2042,51 +2046,12 @@ impl App {
         }
     }
 
-    fn start_preferred_claude_connection(&mut self) {
-        if let Some(item) = provider_picker_items()
-            .into_iter()
-            .find(|item| item.category == "Claude")
-        {
-            self.start_connect_selection(item);
+    fn persist_provider_and_model(&mut self) -> bool {
+        if let Err(error) = Settings::save_model_selection(&self.config) {
+            self.show_command_error(format!("Could not save the model selection: {error}"));
+            return false;
         }
-    }
-
-    fn start_codex_connection(&mut self) {
-        self.start_connect_selection(SelectItem {
-            id: "openai-codex".into(),
-            title: "Codex CLI".into(),
-            description: "Sign in with Codex CLI login".into(),
-            category: "Codex".into(),
-            kind: SelectItemKind::Action,
-            keywords: Vec::new(),
-            badge: None,
-        });
-    }
-
-    fn persist_provider_and_model(&self) {
-        let mut settings = Settings::load_sync().unwrap_or_default();
-        settings.provider = self.config.provider.clone();
-        settings.config.provider = self.config.provider.clone();
-        settings.config.model = self.config.model.clone();
-        let _ = settings.save_sync();
-    }
-
-    fn infer_provider_from_model(model: &str) -> Option<String> {
-        if let Some((provider, _)) = model.split_once('/') {
-            let known = ["anthropic", "codex"];
-            if known.contains(&provider) {
-                return Some(provider.to_string());
-            }
-        }
-
-        if model.starts_with("claude") {
-            Some("anthropic".to_string())
-        } else if model.starts_with("gpt-") {
-            // Codex serves the gpt-* models via ChatGPT OAuth.
-            Some("codex".to_string())
-        } else {
-            None
-        }
+        true
     }
 
     /// Switch the active provider while clearing any explicit model override.
@@ -2245,8 +2210,13 @@ impl App {
         self.cost_tracker.set_model(&model);
         self.model_name = model.clone();
         self.config.model = Some(model.clone());
-        if let Some(provider) = Self::infer_provider_from_model(&model) {
-            self.config.provider = Some(provider);
+        if let Some((provider, _)) = claurst_core::ProviderId::split_model(&model) {
+            self.config.provider = Some(provider.to_owned());
+        } else if self.config.provider.is_none() {
+            self.config.provider = self
+                .model_registry
+                .find_provider_for_model(&model)
+                .map(|id| id.to_string());
         }
         self.refresh_context_window_size();
         // Reset used tokens when switching models (context is fresh).
@@ -2293,6 +2263,7 @@ impl App {
         self.device_auth_pending = None;
         self.pending_mcp_panel_auth = None;
         self.model_picker_fetch_pending = false;
+        self.model_fetch_rx = None;
         self.model_picker_provider_id = None;
         self.has_credentials = has_credentials;
         self.fast_mode = false;
@@ -2406,26 +2377,11 @@ impl App {
             return true;
         }
 
-        let context = crate::handoff::build_handoff_context(&self.messages, familiar);
-        let root = self.project_root().to_string_lossy().to_string();
-        match crate::handoff::send_handoff(familiar, context, &root) {
-            Ok(session_id) => {
-                self.push_notification(
-                    NotificationKind::Info,
-                    format!(
-                        "Handed off to {familiar}. Session created in Coven daemon. (id: {session_id})"
-                    ),
-                    Some(5),
-                );
-            }
-            Err(err) => {
-                self.push_notification(
-                    NotificationKind::Warning,
-                    format!("Handoff failed: {err}"),
-                    Some(5),
-                );
-            }
-        }
+        self.pending_handoff = Some(crate::handoff::HandoffRequest {
+            familiar: familiar.to_owned(),
+            context: crate::handoff::build_handoff_context(&self.messages, familiar),
+            project_root: self.project_root().to_string_lossy().into_owned(),
+        });
         true
     }
 
@@ -3315,7 +3271,9 @@ impl App {
                     && !self.rate_limit_recovery.model.contains("haiku") =>
             {
                 self.set_model(SONNET_MODEL.to_string());
-                self.persist_provider_and_model();
+                if !self.persist_provider_and_model() {
+                    return;
+                }
                 self.rate_limit_recovery
                     .request_retry(Some(SONNET_MODEL.to_string()));
                 self.status_message = Some(format!("Retrying on {}…", SONNET_MODEL));
@@ -3325,7 +3283,9 @@ impl App {
                     && !self.rate_limit_recovery.model.contains("haiku") =>
             {
                 self.set_model(HAIKU_MODEL.to_string());
-                self.persist_provider_and_model();
+                if !self.persist_provider_and_model() {
+                    return;
+                }
                 self.rate_limit_recovery
                     .request_retry(Some(HAIKU_MODEL.to_string()));
                 self.status_message = Some(format!("Retrying on {}…", HAIKU_MODEL));
@@ -4479,11 +4439,14 @@ impl App {
             && self.next_shell.inspector.is_some()
             && context == KeyContext::Chat
             && self.prompt_input.suggestions.is_empty();
-        let contexts = if inspector_layer {
-            vec![KeyContext::Inspector, context]
-        } else {
-            vec![context]
-        };
+        let mut contexts = Vec::with_capacity(3);
+        if inspector_layer {
+            contexts.push(KeyContext::Inspector);
+        }
+        if context == KeyContext::Chat && self.vim_line_open() {
+            contexts.push(KeyContext::VimLine);
+        }
+        contexts.push(context);
         let result = match key_event_to_keystroke(&key) {
             Some(stroke) => self.keybindings.process_layered(stroke, &contexts),
             None => {
@@ -4720,15 +4683,17 @@ impl App {
                         let _ = Self::persist_onboarding_complete();
                         self.connect_dialog.open();
                     }
-                    KeyCode::Char('1') => {
-                        self.onboarding_dialog.dismiss();
-                        let _ = Self::persist_onboarding_complete();
-                        self.start_preferred_claude_connection();
-                    }
-                    KeyCode::Char('2') => {
-                        self.onboarding_dialog.dismiss();
-                        let _ = Self::persist_onboarding_complete();
-                        self.start_codex_connection();
+                    KeyCode::Char(digit) if digit.is_ascii_digit() => {
+                        if let Some(selected) = digit
+                            .to_digit(10)
+                            .and_then(|n| n.checked_sub(1))
+                            .and_then(|index| self.connect_dialog.items.get(index as usize))
+                            .cloned()
+                        {
+                            self.onboarding_dialog.dismiss();
+                            let _ = Self::persist_onboarding_complete();
+                            self.start_connect_selection(selected);
+                        }
                     }
                     _ => {}
                 }
@@ -5174,16 +5139,20 @@ impl App {
                             self.effort_level = e;
                             self.effort_is_set = true;
                         }
-                        // Store explicit selections in the canonical
-                        // "provider/model" form for non-Anthropic providers.
-                        let provider = self.config.provider.as_deref().unwrap_or("anthropic");
-                        let full_model = if provider == "anthropic" {
-                            model_id.clone()
+                        let provider = self
+                            .model_picker_provider_id
+                            .as_deref()
+                            .unwrap_or_else(|| self.config.selected_provider_id());
+                        let full_model = if provider == "anthropic" && !model_id.contains('/') {
+                            model_id
                         } else {
-                            format!("{}/{}", provider, model_id)
+                            format!("{provider}/{model_id}")
                         };
+                        self.config.provider = Some(provider.to_owned());
                         self.set_model(full_model.clone());
-                        self.persist_provider_and_model();
+                        if !self.persist_provider_and_model() {
+                            return false;
+                        }
                         let effort_hint = effort
                             .map(|e| format!(" [{}]", e.label()))
                             .unwrap_or_default();
@@ -5598,6 +5567,7 @@ impl App {
         // empty and no typeahead item is selected. This must run before the
         // user keybinding resolver, which normally claims Enter as submit.
         if key.code == KeyCode::Enter
+            && !self.vim_line_open()
             && !self.is_streaming
             && self.prompt_input.text.is_empty()
             && self.prompt_input.suggestion_index.is_none()
@@ -5621,6 +5591,7 @@ impl App {
             KeybindingResult::Action(action) => return self.handle_keybinding_action(&action),
             KeybindingResult::Pending => return false,
             KeybindingResult::NoMatch if had_pending_chord => return false,
+            KeybindingResult::Unbound if self.vim_line_open() => return false,
             KeybindingResult::Unbound | KeybindingResult::NoMatch => {}
         }
 
@@ -5704,12 +5675,7 @@ impl App {
         if key.code == KeyCode::Char('v')
             && (key.modifiers.contains(KeyModifiers::CONTROL)
                 || key.modifiers.contains(KeyModifiers::SUPER))
-            && !matches!(
-                self.prompt_input.vim_mode,
-                crate::prompt_input::VimMode::Normal
-                    | crate::prompt_input::VimMode::Visual
-                    | crate::prompt_input::VimMode::VisualBlock
-            )
+            && !self.vim_blocks_clipboard_paste()
         {
             use crate::image_paste::{
                 read_clipboard_image, read_clipboard_text, read_primary_text,
@@ -6166,6 +6132,16 @@ impl App {
         }
 
         false
+    }
+
+    /// An open Vim command or search line owns the user's Enter before the CLI
+    /// takes the draft for immediate or queued submission.
+    pub fn vim_line_open(&self) -> bool {
+        self.prompt_input.vim_enabled
+            && matches!(
+                self.prompt_input.vim_mode,
+                VimMode::Command | VimMode::Search
+            )
     }
 
     fn current_key_context(&self) -> KeyContext {
@@ -6699,6 +6675,18 @@ impl App {
             "openSearch" => {
                 self.global_search.open();
                 self.refresh_global_search();
+                false
+            }
+            "vimLineAccept" | "vimLineBackspace" if self.vim_line_open() => {
+                self.prompt_input.vim_command(if action == "vimLineAccept" {
+                    "Enter"
+                } else {
+                    "Backspace"
+                });
+                if std::mem::take(&mut self.prompt_input.vim_quit_requested) {
+                    self.should_exit = true;
+                }
+                self.refresh_prompt_input();
                 false
             }
             "submit" if !self.is_streaming => {
@@ -7353,16 +7341,19 @@ impl App {
         }
     }
 
+    fn vim_blocks_clipboard_paste(&self) -> bool {
+        self.prompt_input.vim_enabled
+            && matches!(
+                self.prompt_input.vim_mode,
+                VimMode::Normal | VimMode::Visual | VimMode::VisualBlock
+            )
+    }
+
     fn prompt_can_accept_selection_paste(&self) -> bool {
         !self.is_streaming
             && self.permission_request.is_none()
             && !self.history_search_overlay.visible
-            && !matches!(
-                self.prompt_input.vim_mode,
-                crate::prompt_input::VimMode::Normal
-                    | crate::prompt_input::VimMode::Visual
-                    | crate::prompt_input::VimMode::VisualBlock
-            )
+            && !self.vim_blocks_clipboard_paste()
     }
 
     fn paste_primary_into_prompt(&mut self) -> bool {
@@ -7447,7 +7438,7 @@ impl App {
         // paste-burst capture while it is open.
         !self.is_streaming
             && !self.any_blocking_modal_open()
-            && self.prompt_input.vim_mode == crate::prompt_input::VimMode::Insert
+            && (!self.prompt_input.vim_enabled || self.prompt_input.vim_mode == VimMode::Insert)
     }
 
     /// Take the next key event saved by `try_detect_paste_burst` when
@@ -8545,11 +8536,6 @@ impl App {
                         // -------------------------------------------------------------------
 
                         let should_submit = self.handle_key_event(key);
-                        // Honour `:q`/`:wq` from vim command-line mode
-                        if self.prompt_input.vim_quit_requested {
-                            self.prompt_input.vim_quit_requested = false;
-                            self.should_exit = true;
-                        }
                         if self.should_exit {
                             return Ok(None);
                         }
@@ -10021,6 +10007,44 @@ role = "Research"
         assert!(!app.prompt_input.vim_enabled);
     }
 
+    #[test]
+    fn vim_command_and_search_own_enter_and_backspace() {
+        let mut app = make_app();
+        assert!(app.intercept_slash_command("vim"));
+        app.set_prompt_text("alpha beta".to_owned());
+        let key = |app: &mut App, code| app.handle_key_event(press_key(code, KeyModifiers::NONE));
+        assert!(key(&mut app, KeyCode::Enter), "Insert submits the draft");
+        key(&mut app, KeyCode::Esc);
+        for c in "/betx".chars() {
+            key(&mut app, KeyCode::Char(c));
+        }
+        key(&mut app, KeyCode::Backspace);
+        key(&mut app, KeyCode::Char('a'));
+        assert!(!key(&mut app, KeyCode::Enter));
+        assert_eq!(app.prompt_input.cursor, 6);
+        assert_eq!(app.prompt_input.text, "alpha beta");
+        for c in ":qx".chars() {
+            key(&mut app, KeyCode::Char(c));
+        }
+        key(&mut app, KeyCode::Backspace);
+        assert!(!key(&mut app, KeyCode::Enter));
+        assert!(app.should_exit);
+        assert_eq!(app.prompt_input.text, "alpha beta");
+    }
+
+    #[test]
+    fn disabling_vim_from_normal_restores_paste() {
+        let mut app = make_app();
+        assert!(app.intercept_slash_command("vim"));
+        app.handle_key_event(press_key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.prompt_input.vim_mode, VimMode::Normal);
+        assert!(!app.prompt_is_accepting_text());
+        assert!(!app.prompt_can_accept_selection_paste());
+        assert!(app.intercept_slash_command("vim"));
+        assert!(app.prompt_is_accepting_text());
+        assert!(app.prompt_can_accept_selection_paste());
+    }
+
     /// Escape reaches vim from the composer in both renderers (#569). It
     /// leaves Insert, so `0` and `i` are vim commands, and leaving an insert
     /// made before the end of the text does not panic.
@@ -10779,7 +10803,7 @@ role = "Research"
         let items = provider_picker_items();
         let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
 
-        assert_eq!(ids, vec!["anthropic-cli", "openai-codex"]);
+        assert_eq!(ids, vec!["anthropic-cli", "openai-codex", "antigravity"]);
         assert!(items.iter().all(|item| {
             let text = format!("{} {}", item.title, item.description).to_ascii_lowercase();
             !text.contains("api key") && !text.contains("oauth")
@@ -10866,6 +10890,37 @@ role = "Research"
             app.prompt_input.text, "/model",
             "Tab must accept the suggestion even while a turn is streaming"
         );
+    }
+
+    #[test]
+    fn model_catalog_model_picker_persists_the_listing_provider_even_for_shared_model_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let coven_home = temp.path().join("coven");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&coven_home).unwrap();
+        let _guard = EnvGuard::set(&home, &coven_home);
+        let mut app = make_app();
+        for (provider, selected) in [
+            ("agy", "antigravity/gpt-future"),
+            ("anthropic", "gpt-future"),
+        ] {
+            app.open_model_picker_for_provider(provider, None);
+            app.model_picker
+                .set_models(vec![crate::model_picker::ModelEntry {
+                    id: "gpt-future".into(),
+                    display_name: "Shared model".into(),
+                    description: String::new(),
+                    is_current: false,
+                }]);
+            app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::empty()));
+            let saved = Settings::load_sync().unwrap().effective_config();
+            assert_eq!(saved.model.as_deref(), Some(selected));
+            assert_eq!(
+                saved.provider.as_deref(),
+                Some(claurst_core::ProviderId::canonical(provider))
+            );
+        }
     }
 
     #[test]

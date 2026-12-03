@@ -32,12 +32,11 @@
 // one kills the CLI and the work the answer was waiting for.
 //
 // Session continuity: the CLI's `session_id` (from the `init` envelope) is
-// cached per process and replayed via `--resume` on follow-up turns. A fresh
+// cached per conversation and replayed via `--resume` on follow-up turns. A fresh
 // conversation (no assistant turns in the request) resets the cache. When no
 // session can be resumed (e.g. Coven Code restarted mid-conversation), the
 // prior transcript is flattened into the prompt instead.
 
-use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
@@ -61,8 +60,9 @@ use crate::provider_types::{
     StreamEvent, SystemPromptStyle,
 };
 
-mod stderr;
-use stderr::StderrDrain;
+use super::stderr::StderrDrain;
+
+mod model_catalog;
 
 #[cfg(all(test, unix))]
 mod background_work_tests;
@@ -70,8 +70,7 @@ mod background_work_tests;
 #[cfg(all(test, unix))]
 mod integration_tests;
 
-/// Env var overriding the `claude` binary location.
-pub const CLAUDE_BIN_ENV: &str = "COVEN_CODE_CLAUDE_BIN";
+pub use claurst_core::accounts::claude_cli::{resolve_claude_binary, CLAUDE_BIN_ENV};
 
 const INSTALL_HINT: &str = "claude CLI not found — install with `npm install -g @anthropic-ai/claude-code`, sign in by running `claude`, and ensure it is on PATH (or set COVEN_CODE_CLAUDE_BIN)";
 
@@ -129,34 +128,6 @@ const HEARTBEAT_PERIOD: std::time::Duration = std::time::Duration::from_secs(15)
 /// to exit, or to start the turn that reports on it, after a `result`. A CLI
 /// that does neither is done, and the stream ends without it.
 const EXIT_GRACE_BEATS: u32 = 2;
-
-/// The `claude` session id carried across turns within this process.
-static CLI_SESSION: Mutex<Option<String>> = Mutex::new(None);
-
-/// Locate the `claude` binary: explicit env override first, then PATH.
-pub fn resolve_claude_binary() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var(CLAUDE_BIN_ENV) {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    let path = std::env::var_os("PATH")?;
-    let names: &[&str] = if cfg!(windows) {
-        &["claude.cmd", "claude.exe", "claude"]
-    } else {
-        &["claude"]
-    };
-    for dir in std::env::split_paths(&path) {
-        for name in names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
 
 // ---------------------------------------------------------------------------
 // Prompt assembly
@@ -674,6 +645,7 @@ enum SpawnOutcome {
 }
 
 pub struct ClaudeCliProvider {
+    pub(crate) config_dir: Option<PathBuf>,
     id: ProviderId,
     /// Resolved lazily so construction never fails; a missing binary
     /// surfaces the install hint when a turn is actually attempted.
@@ -704,8 +676,23 @@ impl ClaudeCliProvider {
             binary: resolve_claude_binary(),
             heartbeat: HEARTBEAT_PERIOD,
             quiet_limit: quiet_limit_from(std::env::var(CLAUDE_QUIET_LIMIT_ENV).ok().as_deref()),
+            config_dir: None,
             goal_authority: None,
         }
+    }
+
+    /// Use the active named subscription's CLI-owned configuration, or the
+    /// CLI's default configuration when no named subscription is selected.
+    pub fn for_active_profile() -> Self {
+        let accounts = claurst_core::accounts::AccountRegistry::load();
+        let mut provider = Self::new();
+        if let Some(profile) = accounts
+            .active_profile(ProviderId::ANTHROPIC)
+            .filter(|p| p.claude_cli)
+        {
+            provider.config_dir = Some(claurst_core::accounts::claude_cli::config_dir(&profile.id));
+        }
+        provider
     }
 
     fn binary_or_default(&self) -> PathBuf {
@@ -733,10 +720,9 @@ impl ClaudeCliProvider {
     /// line to confirm the process came up.
     async fn spawn_turn(
         &self,
-        model: &str,
+        request: &ProviderRequest,
         content: &[ContentBlock],
         resume: Option<&str>,
-        permission: Option<&PermissionMode>,
     ) -> Result<SpawnOutcome, ProviderError> {
         // Coven's permission policy, when Coven started this engine. Without
         // it the CLI would run under whatever the operator's and the
@@ -744,6 +730,7 @@ impl ClaudeCliProvider {
         // permission mode: `build_args` passes the turn's own. A read-only
         // turn gets the policy without its allow rules, which the CLI would
         // otherwise apply in plan mode as well.
+        let permission = request.permission_mode.as_ref();
         let read_only = cli_permission_mode(permission) == READ_ONLY_CLI_MODE;
         let policy_args =
             super::claude_cli_policy::args_from_environment(read_only).map_err(|message| {
@@ -754,9 +741,24 @@ impl ClaudeCliProvider {
                     body: None,
                 }
             })?;
-        let mut command = Command::new(self.binary_or_default());
+        // Resolve relative executable paths against the launcher's cwd before
+        // selecting the conversation directory for the child.
+        let program = self.binary_or_default();
+        let executable = if program.components().count() == 1 && program.is_relative() {
+            which::which(&program)
+                .map_err(|_| self.spawn_error(std::io::ErrorKind::NotFound.into()))?
+        } else {
+            std::path::absolute(program).map_err(|error| self.spawn_error(error))?
+        };
+        let mut command = Command::new(executable);
+        if let Some(cwd) = &request.working_dir {
+            command.current_dir(cwd);
+        }
+        if let Some(directory) = &self.config_dir {
+            claurst_core::accounts::claude_cli::configure(&mut command, directory);
+        }
         command
-            .args(build_args(model, resume, permission))
+            .args(build_args(&request.model, resume, permission))
             .args(policy_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -878,21 +880,19 @@ impl ClaudeCliProvider {
             .iter()
             .any(|message| matches!(message.role, Role::Assistant));
         let resume_session = if has_assistant_turns {
-            CLI_SESSION.lock().clone()
+            request.cli_session.resume_id.lock().clone()
         } else {
             // Fresh conversation (e.g. /clear): drop any cached session.
-            *CLI_SESSION.lock() = None;
+            *request.cli_session.resume_id.lock() = None;
             None
         };
 
-        let permission = request.permission_mode.as_ref();
         if let Some(session_id) = resume_session {
             match self
                 .spawn_turn(
-                    &request.model,
+                    request,
                     &current_turn_content(request, false),
                     Some(&session_id),
-                    permission,
                 )
                 .await?
             {
@@ -900,16 +900,13 @@ impl ClaudeCliProvider {
                 SpawnOutcome::ExitedEarly { .. } => {
                     // Stale session — start over with the transcript inlined.
                     warn!(session_id = %session_id, "claude CLI session could not be resumed; starting fresh");
-                    *CLI_SESSION.lock() = None;
+                    *request.cli_session.resume_id.lock() = None;
                 }
             }
         }
 
         let content = current_turn_content(request, has_assistant_turns);
-        match self
-            .spawn_turn(&request.model, &content, None, permission)
-            .await?
-        {
+        match self.spawn_turn(request, &content, None).await? {
             SpawnOutcome::Turn(turn) => Ok(*turn),
             SpawnOutcome::ExitedEarly { stderr: detail } => Err(ProviderError::Other {
                 provider: self.id.clone(),
@@ -1010,7 +1007,8 @@ impl LlmProvider for ClaudeCliProvider {
     {
         let mut turn = self.start_turn(&request).await?;
         let provider_id = self.id.clone();
-        let fallback_model = request.model.clone();
+        let fallback_model = request.model;
+        let cli_session = request.cli_session;
         let heartbeat_period = self.heartbeat;
         let quiet_limit = self.quiet_limit;
 
@@ -1029,7 +1027,7 @@ impl LlmProvider for ClaudeCliProvider {
             loop {
                 let outcome = mapper.map_line(&line);
                 if let Some(session_id) = mapper.session_id.as_deref() {
-                    let mut cached = CLI_SESSION.lock();
+                    let mut cached = cli_session.resume_id.lock();
                     if cached.as_deref() != Some(session_id) {
                         *cached = Some(session_id.to_string());
                     }
@@ -1211,6 +1209,7 @@ impl LlmProvider for ClaudeCliProvider {
                     binary: self.binary.clone(),
                     heartbeat: self.heartbeat,
                     quiet_limit: self.quiet_limit,
+                    config_dir: self.config_dir.clone(),
                     goal_authority: Some((turn.clone(), permission)),
                 }
                 .create_message_stream(request)
@@ -1221,7 +1220,7 @@ impl LlmProvider for ClaudeCliProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        Ok(super::anthropic::claude_model_catalog())
+        self.cli_model_catalog().await
     }
 
     async fn health_check(&self) -> Result<ProviderStatus, ProviderError> {
@@ -1290,6 +1289,8 @@ mod tests {
             stop_sequences: Vec::new(),
             thinking: None,
             provider_options: json!({}),
+            working_dir: None,
+            cli_session: Default::default(),
             permission_mode: None,
         }
     }
@@ -1303,6 +1304,7 @@ mod tests {
             ),
             heartbeat: HEARTBEAT_PERIOD,
             quiet_limit: None,
+            config_dir: None,
             goal_authority: None,
         };
         let request = request_with(vec![Message::user("fixture prompt")]);
@@ -1344,6 +1346,7 @@ mod tests {
             binary: Some(binary),
             heartbeat: std::time::Duration::from_millis(100),
             quiet_limit: None,
+            config_dir: None,
             goal_authority: None,
         };
         let request = request_with(vec![Message::user("fixture prompt")]);
@@ -1398,6 +1401,7 @@ mod tests {
             binary: Some(binary),
             heartbeat: std::time::Duration::from_secs(30),
             quiet_limit: None,
+            config_dir: None,
             goal_authority: None,
         };
         let request = request_with(vec![Message::user("fixture prompt")]);
@@ -1437,6 +1441,7 @@ mod tests {
             binary: Some(binary),
             heartbeat: std::time::Duration::from_millis(50),
             quiet_limit,
+            config_dir: None,
             goal_authority: None,
         };
         let request = request_with(vec![Message::user("fixture prompt")]);
@@ -1570,6 +1575,7 @@ mod tests {
                 binary: Some(binary),
                 heartbeat: std::time::Duration::from_millis(50),
                 quiet_limit: Some(std::time::Duration::from_secs(1)),
+                config_dir: None,
                 goal_authority: None,
             };
             let request = request_with(vec![Message::user("fixture prompt")]);

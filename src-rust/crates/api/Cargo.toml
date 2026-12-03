@@ -5,7 +5,10 @@ edition.workspace = true
 
 [dependencies]
 uuid = { workspace = true }
+dirs = { workspace = true }
+tempfile = { workspace = true }
 claurst-core = { workspace = true }
+chrono = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
 reqwest = { workspace = true }
@@ -16,6 +19,7 @@ tracing = { workspace = true }
 bytes = { workspace = true }
 async-trait = { workspace = true }
 parking_lot = { workspace = true }
+which = { workspace = true }
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
 async-stream = { workspace = true }
 

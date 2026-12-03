@@ -137,15 +137,18 @@ fn ticks(directory: &Path) -> usize {
     panic!("could not read {}", path.display());
 }
 
+/// Wait until the ticker has written the requested number of lines.
+async fn wait_for_ticks(directory: &Path, count: usize) {
+    while ticks(directory) < count {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Whether the file reaches `count` lines within 20 s.
 async fn reaches_ticks(directory: &Path, count: usize) -> bool {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while ticks(directory) < count {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .is_ok()
+    tokio::time::timeout(Duration::from_secs(20), wait_for_ticks(directory, count))
+        .await
+        .is_ok()
 }
 
 /// The tick count 3 s after the call ended, when a pass already under way has
@@ -160,7 +163,7 @@ async fn ticks_after_stop(directory: &Path) -> (usize, usize) {
 async fn check_cancel(shell: Shell, ticker: Ticker) {
     let directory = workspace();
     let ctx = context(directory.path());
-    let call = tokio::spawn(async move {
+    let mut call = tokio::spawn(async move {
         shell
             .tool()
             .execute(
@@ -169,10 +172,23 @@ async fn check_cancel(shell: Shell, ticker: Ticker) {
             )
             .await
     });
-    assert!(
-        reaches_ticks(directory.path(), 2).await,
-        "the loop never started"
-    );
+    // Allow a cold shell to start, then require another tick before cancellation.
+    let ready = async {
+        let first =
+            tokio::time::timeout(Duration::from_secs(60), wait_for_ticks(directory.path(), 1));
+        assert!(
+            first.await.is_ok(),
+            "{shell:?} {ticker:?} did not start within 60s (possible runner load)"
+        );
+        assert!(
+            reaches_ticks(directory.path(), 2).await,
+            "{shell:?} {ticker:?} started but did not write a second tick within 20s"
+        );
+    };
+    tokio::select! {
+        result = &mut call => panic!("{shell:?} {ticker:?} ended before cancellation: {result:?}"),
+        () = ready => {}
+    }
     assert!(!call.is_finished(), "the loop ended on its own");
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
@@ -182,6 +198,13 @@ async fn check_cancel(shell: Shell, ticker: Ticker) {
         settled, later,
         "the {ticker:?} loop kept running after the call was cancelled ({shell:?}): \
          {stopped} ticks at the cancel, {settled} 3 s later, {later} 6 s later"
+    );
+    // Both tickers run for 60 passes. Check after observing the stopped count so
+    // a stall anywhere around abort cannot turn natural completion into a pass.
+    assert!(
+        later <= 50,
+        "too late to verify {shell:?} {ticker:?} cancellation on this runner: \
+         observed {later} of 60 ticks, need at least 10 remaining"
     );
 }
 
@@ -354,7 +377,7 @@ async fn start_background(
         .to_owned()
 }
 
-/// The background task's status once it has ended, within 30 s.
+/// The background task's status once it has ended.
 async fn ended(id: &str) -> TaskStatus {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -366,7 +389,13 @@ async fn ended(id: &str) -> TaskStatus {
         }
     })
     .await
-    .expect("the background task never ended")
+    .unwrap_or_else(|_| {
+        let task = global_registry().get(id).unwrap();
+        panic!(
+            "background task {id} did not end within 30s (possible runner load); status: {:?}, output: {:?}",
+            task.status, task.output
+        )
+    })
 }
 
 /// Cancelling a background task with the monitor tool stops the loop its
@@ -424,6 +453,17 @@ async fn check_background_detached(shell: Shell) {
     let directory = workspace();
     let ctx = context(directory.path());
     let id = start_background(shell, DETACH, 120_000, &ctx).await;
+    // Cold PowerShell startup precedes the child tick. The parent can exit before
+    // we observe it, including when startup fails; check its exit code in either case.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while global_registry().get(&id).unwrap().status == TaskStatus::Running
+            && ticks(directory.path()) == 0
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{shell:?} task {id} neither exited nor started its child within 60s (possible runner load)"));
     assert_eq!(ended(&id).await, TaskStatus::Failed("exit code 3".into()));
     let output = global_registry().get(&id).unwrap().output.join("\n");
     assert_detached_loop_runs(directory.path(), &output, shell).await;

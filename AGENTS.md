@@ -113,10 +113,9 @@ For parallel-agent or batch work:
 
 ## Providers
 
-Coven Code supports exactly two providers: **Claude** (Anthropic) and **Codex**
-(OpenAI Codex via ChatGPT OAuth). The provider layer lives in
-`crates/api/src/providers/` (`anthropic.rs`, `claude_cli.rs`, `codex.rs`) and
-is registered in `crates/api/src/registry.rs`.
+Coven Code supports Claude (Anthropic), Codex (OpenAI Codex via ChatGPT OAuth) and Google Antigravity through the locally installed `agy` CLI. Provider adapters live in `crates/api/src/providers/` and register through `crates/api/src/registry.rs`. Keep account-visible model discovery on the same transport as execution. Public metadata may enrich a listed model or supply an explicitly unverified fallback.
+
+Google credentials belong to `agy`. Discover selectors with `agy models` and pass an explicit selection to the headless child with `--model`. Preserve the provider-qualified identity even when another provider lists the same model. Keep scoped workspace and turn permission checks at the dispatch boundary.
 
 Claude has two transports: with an API key (`ANTHROPIC_API_KEY` or stored
 key), requests go direct via `anthropic.rs`; without one, turns run through

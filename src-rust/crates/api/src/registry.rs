@@ -1,7 +1,6 @@
 // registry.rs — Registry of the available LLM providers.
 //
-// Coven Code supports exactly two providers: **Anthropic** (Claude) and
-// **Codex** (OpenAI Codex via OAuth). The registry holds an
+// Coven Code supports Claude, Codex, and Google Antigravity CLI. It holds an
 // `Arc<dyn LlmProvider>` for each and exposes lookup, health-check, and
 // default-provider helpers.
 
@@ -13,7 +12,7 @@ use claurst_core::ProviderId;
 use crate::client::ClientConfig;
 use crate::provider::LlmProvider;
 use crate::provider_types::ProviderStatus;
-use crate::providers::{AnthropicProvider, ClaudeCliProvider, CodexProvider};
+use crate::providers::{AnthropicProvider, AntigravityProvider, ClaudeCliProvider, CodexProvider};
 
 /// Resolve the configured API base override for a provider, if any.
 pub fn resolve_provider_api_base(
@@ -57,12 +56,13 @@ pub fn provider_from_config(
     config: &claurst_core::config::Config,
     provider_id: &str,
 ) -> Option<Arc<dyn LlmProvider>> {
-    let provider_cfg = config.provider_configs.get(provider_id);
-    if provider_cfg.is_some_and(|provider| !provider.enabled) {
+    let provider_id = canonical_provider_id(provider_id);
+    if provider_disabled(config, provider_id) {
         return None;
     }
 
     match provider_id {
+        ProviderId::ANTIGRAVITY => Some(Arc::new(AntigravityProvider::new())),
         // Anthropic is registered via `with_anthropic`, not here.
         "anthropic" => None,
         "codex" | "openai-codex" => {
@@ -72,6 +72,15 @@ pub fn provider_from_config(
     }
 }
 
+fn provider_disabled(config: &claurst_core::config::Config, provider_id: &str) -> bool {
+    config
+        .provider_configs
+        .iter()
+        .any(|(configured_id, settings)| {
+            canonical_provider_id(configured_id) == provider_id && !settings.enabled
+        })
+}
+
 /// Map alias provider ids to their canonical registered form.
 ///
 /// The device-auth flow and older persisted configs refer to the Codex
@@ -79,10 +88,80 @@ pub fn provider_from_config(
 /// query runtime all register it as "codex". Registry lookups are exact-match
 /// on the provider's self-reported id, so callers must canonicalize first.
 pub fn canonical_provider_id(id: &str) -> &str {
-    match id {
-        "openai-codex" => "codex",
-        other => other,
+    ProviderId::canonical(id)
+}
+
+/// Resolve only the named profile. Never substitute the global active credential.
+pub async fn provider_for_familiar_account(
+    account: &claurst_core::accounts::FamiliarAccount,
+    allow_delegated_tools: bool,
+) -> Option<Arc<dyn LlmProvider>> {
+    if !account.eligible().await {
+        return None;
     }
+    match account.provider.as_str() {
+        "codex" => {
+            CodexProvider::from_profile(&account.id).map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+        }
+        "anthropic" => {
+            if claurst_core::accounts::AccountRegistry::load()
+                .get("anthropic", &account.id)
+                .is_some_and(|p| p.claude_cli)
+            {
+                if !allow_delegated_tools {
+                    return None;
+                }
+                let mut provider = ClaudeCliProvider::new();
+                provider.config_dir =
+                    Some(claurst_core::accounts::claude_cli::config_dir(&account.id));
+                return Some(Arc::new(provider));
+            }
+            let mut tokens =
+                claurst_core::oauth::OAuthTokens::load_for_profile(&account.id).await?;
+            if !tokens.bearer_auth_is_usable() {
+                return None;
+            }
+            if tokens.uses_bearer_auth() && tokens.is_expired() {
+                tokens = tokens.refresh_for_profile(Some(&account.id)).await.ok()?;
+            }
+            let client = ClientConfig {
+                api_key: tokens.effective_credential()?.to_owned(),
+                use_bearer_auth: tokens.uses_bearer_auth(),
+                ..Default::default()
+            };
+            AnthropicProvider::from_config(client)
+                .ok()
+                .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+        }
+        _ => None,
+    }
+}
+
+/// Resolve the Claude transport for a turn or listing using the same auth order.
+pub async fn anthropic_provider_for_config(
+    config: &claurst_core::config::Config,
+    allow_delegated_tools: bool,
+) -> Option<Arc<dyn LlmProvider>> {
+    if let Some((api_key, use_bearer_auth)) =
+        config.resolve_anthropic_auth_async().await.or_else(|| {
+            claurst_core::AuthStore::load()
+                .api_key_for("anthropic")
+                .filter(|key| !key.is_empty())
+                .map(|key| (key, false))
+        })
+    {
+        let client = ClientConfig {
+            api_key,
+            use_bearer_auth,
+            api_base: config.resolve_anthropic_api_base(),
+            ..Default::default()
+        };
+        return AnthropicProvider::from_config(client)
+            .ok()
+            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>);
+    }
+    allow_delegated_tools
+        .then(|| Arc::new(ClaudeCliProvider::for_active_profile()) as Arc<dyn LlmProvider>)
 }
 
 pub fn runtime_provider_for(provider_id: &str) -> Option<Arc<dyn LlmProvider>> {
@@ -94,8 +173,12 @@ pub fn runtime_provider_for_with_delegation(
     provider_id: &str,
     allow_delegated_tools: bool,
 ) -> Option<Arc<dyn LlmProvider>> {
-    match provider_id {
-        "codex" | "openai-codex" => {
+    match canonical_provider_id(provider_id) {
+        ProviderId::ANTIGRAVITY => {
+            return allow_delegated_tools
+                .then(|| Arc::new(AntigravityProvider::new()) as Arc<dyn LlmProvider>)
+        }
+        "codex" => {
             return CodexProvider::from_stored().map(|p| Arc::new(p) as Arc<dyn LlmProvider>);
         }
         _ => {}
@@ -107,7 +190,7 @@ pub fn runtime_provider_for_with_delegation(
         // Claude without an API key runs through the local `claude` CLI —
         // never through an imported OAuth token, which gets rate limited.
         _ if provider_id == "anthropic" && allow_delegated_tools => {
-            Some(Arc::new(ClaudeCliProvider::new()) as Arc<dyn LlmProvider>)
+            Some(Arc::new(ClaudeCliProvider::for_active_profile()) as Arc<dyn LlmProvider>)
         }
         _ => None,
     }
@@ -124,7 +207,7 @@ impl ProviderRegistry {
 
     /// Register a provider. Returns `&mut self` for builder chaining.
     pub fn register(&mut self, provider: Arc<dyn LlmProvider>) -> &mut Self {
-        let id = provider.id().clone();
+        let id = ProviderId::new(canonical_provider_id(provider.id()));
         self.providers.insert(id, provider);
         self
     }
@@ -134,6 +217,11 @@ impl ProviderRegistry {
     /// # Panics
     /// Panics if no provider with that ID has been registered.
     pub fn set_default(&mut self, id: ProviderId) -> &mut Self {
+        let id = if canonical_provider_id(&id) == &*id {
+            id
+        } else {
+            canonical_provider_id(&id).into()
+        };
         assert!(
             self.providers.contains_key(&id),
             "set_default: provider '{}' is not registered",
@@ -145,7 +233,7 @@ impl ProviderRegistry {
 
     /// Get a provider by ID.
     pub fn get(&self, id: &ProviderId) -> Option<&Arc<dyn LlmProvider>> {
-        self.providers.get(id)
+        self.providers.get(canonical_provider_id(id))
     }
 
     /// Get the default provider.
@@ -223,7 +311,12 @@ impl ProviderRegistry {
             }
         }
 
-        let default_provider_id = ProviderId::new(active_provider);
+        if provider_disabled(config, ProviderId::ANTIGRAVITY) {
+            registry
+                .providers
+                .remove(&ProviderId::new(ProviderId::ANTIGRAVITY));
+        }
+        let default_provider_id = ProviderId::new(canonical_provider_id(active_provider));
         if registry.get(&default_provider_id).is_some() {
             registry.set_default(default_provider_id);
         }
@@ -240,13 +333,16 @@ impl ProviderRegistry {
         self
     }
 
-    /// Build a registry with Anthropic plus Codex (when its OAuth tokens are
-    /// present).  Anthropic is always the default provider.
+    /// Register Anthropic by default, Codex when authenticated, and Antigravity
+    /// when its executable is installed.
     ///
     /// This is the recommended constructor for production use.
     pub fn from_environment(anthropic_config: ClientConfig) -> Self {
         let mut registry = Self::with_anthropic(anthropic_config);
         registry.with_codex_if_configured();
+        if AntigravityProvider::is_installed() {
+            registry.register(Arc::new(AntigravityProvider::new()));
+        }
         registry
     }
 
@@ -296,5 +392,26 @@ mod tests {
         assert_eq!(canonical_provider_id("openai-codex"), "codex");
         assert_eq!(canonical_provider_id("codex"), "codex");
         assert_eq!(canonical_provider_id("anthropic"), "anthropic");
+        assert_eq!(canonical_provider_id("agy"), "antigravity");
+    }
+
+    #[test]
+    fn antigravity_delegation_and_disabled_configuration_apply_to_both_spellings() {
+        for spelling in ["agy", "antigravity"] {
+            assert!(runtime_provider_for_with_delegation(spelling, false).is_none());
+            assert_eq!(
+                runtime_provider_for_with_delegation(spelling, true)
+                    .unwrap()
+                    .id(),
+                &ProviderId::new(ProviderId::ANTIGRAVITY)
+            );
+            let mut config = claurst_core::config::Config::default();
+            config.provider_configs.insert(
+                spelling.into(),
+                serde_json::from_str(r#"{"enabled":false}"#).unwrap(),
+            );
+            assert!(provider_from_config(&config, "antigravity").is_none());
+            assert!(provider_from_config(&config, "agy").is_none());
+        }
     }
 }

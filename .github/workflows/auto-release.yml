@@ -145,11 +145,13 @@ jobs:
 
       - name: Summary
         if: steps.marker.outputs.found == 'true'
+        env:
+          TAG: ${{ steps.marker.outputs.tag }}
         run: |
           {
             echo "## Auto-release dispatched"
             echo
-            echo "- Tag: \`${{ steps.marker.outputs.tag }}\`"
+            echo "- Tag: \`$TAG\`"
             echo "- Version stamped into Cargo.toml/lock, npm, README, docs, ACP registry."
             echo "- Bump committed to main as \`github-actions[bot]\` (\`[skip ci]\`)."
             echo "- Release pipeline dispatched — watch the Release workflow for build/publish progress."

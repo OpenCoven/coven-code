@@ -8,6 +8,7 @@
 //    - Headless (--print / -p) mode: single query, output to stdout
 //    - Interactive REPL mode: full TUI with ratatui
 
+mod claude_subscription;
 mod codex_oauth_flow;
 mod diagnostics;
 mod headless;
@@ -306,7 +307,7 @@ struct Cli {
     #[arg(long = "fallback-model")]
     fallback_model: Option<String>,
 
-    /// LLM provider to use (default: anthropic). Supported: anthropic, codex
+    /// LLM provider to use (default: anthropic). Supported: anthropic, codex, antigravity (agy)
     #[arg(long, env = "COVEN_CODE_PROVIDER")]
     provider: Option<String>,
 
@@ -511,7 +512,10 @@ async fn run() -> anyhow::Result<()> {
                 anyhow::bail!("Workspace sandbox verification requires exactly one policy file.");
             };
             let file = Path::new(file);
-            workspace_scope::WorkspaceScope::read(file, &std::env::current_dir()?)?
+            let cwd = std::env::current_dir().with_context(|| {
+                format!("Could not locate the working folder for workspace policy {file:?}")
+            })?;
+            workspace_scope::WorkspaceScope::read(file, &cwd)?
                 .verify(file)
                 .await?
                 .write_receipt(std::io::stdout().lock())?;
@@ -727,9 +731,7 @@ async fn run() -> anyhow::Result<()> {
     if let Some(ref key) = cli.api_key {
         config.api_key = Some(key.clone());
     }
-    if let Some(ref m) = cli.model {
-        config.model = Some(m.clone());
-    }
+    apply_model_options(&mut config, cli.provider.as_deref(), cli.model.as_deref())?;
     if let Some(mt) = cli.max_tokens {
         config.max_tokens = Some(mt);
     }
@@ -805,9 +807,6 @@ async fn run() -> anyhow::Result<()> {
         config.permission_mode = PermissionMode::Default;
     }
     config.project_dir = Some(cwd.clone());
-    if let Some(p) = &cli.provider {
-        config.provider = Some(p.clone());
-    }
     if let Some(base) = &cli.api_base {
         // Store in the provider's config entry
         let provider_id = config
@@ -874,6 +873,10 @@ async fn run() -> anyhow::Result<()> {
         anyhow::ensure!(
             active_provider != "anthropic" || !api_key.is_empty(),
             "Workspace write access with Coven Code requires direct Anthropic credentials. Configure an API key or use an engine with verified subscription support."
+        );
+        anyhow::ensure!(
+            active_provider != claurst_core::ProviderId::ANTIGRAVITY,
+            "Antigravity CLI cannot run in a scoped workspace."
         );
         scope.emit_admission(&cwd, std::io::stdout().lock())?;
         scope.install()?;
@@ -1041,7 +1044,7 @@ async fn run() -> anyhow::Result<()> {
     // Build query config
     let mut query_config =
         claurst_query::QueryConfig::from_config_with_registry(&config, &model_registry);
-    query_config.preserve_selected_model = cli.model.is_some() || cli.provider.is_some();
+    query_config.preserve_selected_model = config.model.is_some() || cli.provider.is_some();
     query_config.model_registry = Some(model_registry.clone());
     query_config.max_turns_override = cli.max_turns;
     query_config.system_prompt = Some(system_prompt);
@@ -1226,11 +1229,16 @@ async fn run() -> anyhow::Result<()> {
     let auth_store = claurst_core::AuthStore::load();
     let has_saved_credentials = !auth_store.credentials.is_empty()
         || claurst_core::oauth_config::get_codex_tokens().is_some();
-    let has_credentials = !api_key.is_empty()
+    let has_credentials = if config.selected_provider_id() == claurst_core::ProviderId::ANTIGRAVITY
+    {
+        claurst_api::providers::AntigravityProvider::is_installed()
+    } else {
+        !api_key.is_empty()
         || has_saved_credentials
         // Keyless Claude runs through the local `claude` CLI runtime.
         || claurst_api::providers::claude_cli::resolve_claude_binary().is_some()
-        || config.provider.as_deref().is_some_and(|p| p != "anthropic");
+        || config.provider.as_deref().is_some_and(|p| p != "anthropic")
+    };
 
     // Interactive sessions fire scheduled prompts in the background.
     let cron_cancel = tokio_util::sync::CancellationToken::new();
@@ -1347,40 +1355,6 @@ fn replace_mcp_runtime(
     filter_tools_for_hosted_review(build_tools_with_mcp(new_manager), &cmd_ctx.config)
 }
 
-fn model_cache_dir() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("coven-code")
-}
-
-/// Resolve the models.dev source URL, honoring env-var overrides.
-fn models_source_url() -> String {
-    std::env::var("COVEN_CODE_MODELS_URL")
-        .or_else(|_| std::env::var("MODELS_DEV_URL"))
-        .unwrap_or_else(|_| "https://models.dev/api.json".to_string())
-}
-
-/// Default cache filename — derived from the source URL so a custom
-/// `COVEN_CODE_MODELS_URL` doesn't stomp the canonical models.dev cache.
-fn models_cache_path() -> PathBuf {
-    let url = models_source_url();
-    let filename = if url == "https://models.dev/api.json" {
-        "models.json".to_string()
-    } else {
-        // Hash the source URL into the filename so two different mirrors
-        // each get their own cache file.
-        let h = xxhash_rust::xxh64::xxh64(url.as_bytes(), 0);
-        format!("models-{:016x}.json", h)
-    };
-    model_cache_dir().join(filename)
-}
-
-/// Legacy cache file location — kept so old installs don't lose their
-/// previously-fetched data on first run with the new layout.
-fn models_dev_cache_path() -> PathBuf {
-    model_cache_dir().join("models_dev.json")
-}
-
 /// Implementation of the `coven-code models` subcommand.
 ///
 /// Flags:
@@ -1418,46 +1392,70 @@ async fn run_models_command(args: &[String]) -> anyhow::Result<()> {
         }
     }
 
-    let mut registry = claurst_api::ModelRegistry::new().with_cache_path(models_cache_path());
+    let mut registry = claurst_api::ModelRegistry::cached();
 
     if refresh {
-        // Force-refresh by clearing the freshness check first.
-        let _ = std::fs::remove_file(models_cache_path());
-        match registry.refresh_from_models_dev().await {
-            Ok(true) => eprintln!("✓ Refreshed from {}", models_source_url()),
+        match registry.refresh(true).await {
+            Ok(true) => eprintln!(
+                "✓ Refreshed from {}",
+                claurst_api::ModelRegistry::source_url()
+            ),
             Ok(false) => eprintln!("(no refresh performed — disabled via env or cache fresh)"),
             Err(err) => eprintln!("⚠ refresh failed: {}", err),
         }
-    } else {
-        // Best-effort: overlay any disk-cached copy on top of the bundled
-        // snapshot.  Path may not exist on first run — that's fine.
-        registry.load_cache(&models_cache_path());
     }
 
-    let mut entries: Vec<&claurst_api::ModelEntry> = match &provider_filter {
-        Some(pid) => registry.list_by_provider(pid),
-        None => registry.list_all(),
+    let config = Settings::load_hierarchical(&std::env::current_dir()?)
+        .await
+        .effective_config();
+    let mut providers = std::collections::BTreeSet::new();
+    if let Some(filter) = &provider_filter {
+        providers.insert(claurst_api::registry::canonical_provider_id(filter));
+    } else {
+        providers.extend(registry.list_providers().into_iter().map(|p| &*p.id));
+        providers.extend(["anthropic", "codex", "antigravity"]);
+    }
+    let lookup = |provider: &'static str| {
+        let requested = providers.contains(provider);
+        let config = &config;
+        async move {
+            if requested {
+                claurst_api::model_inventory::discover(config, provider, config.familiar.as_deref())
+                    .await
+            } else {
+                Ok(None)
+            }
+        }
     };
-
-    // Stable order: provider id, then by descending release_date so newest
-    // models appear first.
-    entries.sort_by(|a, b| {
-        (*a.info.provider_id)
-            .cmp(&*b.info.provider_id)
-            .then_with(|| {
-                let rd_a = a.release_date.as_deref().unwrap_or("");
-                let rd_b = b.release_date.as_deref().unwrap_or("");
-                rd_b.cmp(rd_a)
-            })
-            .then_with(|| (*a.info.id).cmp(&*b.info.id))
-    });
+    let (claude, codex, google) =
+        tokio::join!(lookup("anthropic"), lookup("codex"), lookup("antigravity"));
+    let mut accounts = std::collections::HashMap::from([
+        ("anthropic", claude),
+        ("codex", codex),
+        ("antigravity", google),
+    ]);
+    let mut entries = Vec::new();
+    for provider in providers {
+        let live = match accounts.remove(provider).transpose() {
+            Ok(models) => models.flatten(),
+            Err(error) => {
+                if provider_filter.is_some() {
+                    eprintln!("{provider}: {error}");
+                }
+                None
+            }
+        };
+        entries.extend(registry.inventory(provider, live, &config));
+    }
 
     if as_json {
         // Re-key by `provider/model` for jq-friendly output.
-        let mut map: std::collections::BTreeMap<String, &claurst_api::ModelEntry> =
-            std::collections::BTreeMap::new();
+        let mut map = std::collections::BTreeMap::new();
         for e in &entries {
-            map.insert(format!("{}/{}", e.info.provider_id, e.info.id), *e);
+            map.insert(
+                format!("{}/{}", e.model.info.provider_id, e.model.info.id),
+                e,
+            );
         }
         let json = serde_json::to_string_pretty(&map)?;
         println!("{}", json);
@@ -1477,10 +1475,23 @@ async fn run_models_command(args: &[String]) -> anyhow::Result<()> {
 
     let total = entries.len();
 
-    for entry in &entries {
-        let ctx_k = entry.info.context_window / 1000;
-        let in_cost = entry.cost_input.unwrap_or(0.0);
-        let out_cost = entry.cost_output.unwrap_or(0.0);
+    for row in &entries {
+        let entry = &row.model;
+        let tokens = |n| {
+            if n == 0 {
+                "unknown".to_owned()
+            } else {
+                format!("{}K", n / 1000)
+            }
+        };
+        let price = |p: Option<f64>| {
+            p.map(|v| format!("${v:.2}/M"))
+                .unwrap_or_else(|| "unknown".to_owned())
+        };
+        let ctx = tokens(entry.info.context_window);
+        let in_cost = price(entry.cost_input);
+        let out_cost = price(entry.cost_output);
+        let access = row.availability;
 
         let mut flags = Vec::new();
         if entry.tool_calling {
@@ -1506,12 +1517,12 @@ async fn run_models_command(args: &[String]) -> anyhow::Result<()> {
 
         if verbose {
             println!(
-                "{}/{}  {}  ctx={}K  out={}K  in=${:.2}/M  out=${:.2}/M{}",
+                "{}/{}  {}  ctx={}  out={}  in={}  out={}{}  availability={access}",
                 entry.info.provider_id,
                 entry.info.id,
                 entry.info.name,
-                ctx_k,
-                entry.info.max_output_tokens / 1000,
+                ctx,
+                tokens(entry.info.max_output_tokens),
                 in_cost,
                 out_cost,
                 flags_str,
@@ -1549,11 +1560,11 @@ async fn run_models_command(args: &[String]) -> anyhow::Result<()> {
             }
         } else {
             println!(
-                "{}/{} — {} (ctx: {}K, in: ${:.2}/M, out: ${:.2}/M){}",
+                "{}/{} — {} (ctx: {}, in: {}, out: {}){} [{access}]",
                 entry.info.provider_id,
                 entry.info.id,
                 entry.info.name,
-                ctx_k,
+                ctx,
                 in_cost,
                 out_cost,
                 flags_str,
@@ -1565,7 +1576,11 @@ async fn run_models_command(args: &[String]) -> anyhow::Result<()> {
         eprintln!(
             "\n{} models across {} providers.  Use `coven-code models <provider>` to filter.",
             total,
-            registry.provider_count()
+            entries
+                .iter()
+                .map(|r| &r.model.info.provider_id)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
         );
     }
 
@@ -1573,101 +1588,15 @@ async fn run_models_command(args: &[String]) -> anyhow::Result<()> {
 }
 
 fn load_cached_model_registry() -> Arc<claurst_api::ModelRegistry> {
-    let mut reg = claurst_api::ModelRegistry::new();
-    // COVEN_CODE_MODELS_PATH wins outright — useful for offline dev where you
-    // pin a known-good api.json on disk.
-    if let Ok(custom) = std::env::var("COVEN_CODE_MODELS_PATH") {
-        reg.load_cache(&PathBuf::from(custom));
-    } else {
-        reg.load_cache(&models_cache_path());
-        // Migration nicety: if the new cache file is missing but the old
-        // one exists, ingest it once.
-        if !models_cache_path().exists() {
-            reg.load_cache(&models_dev_cache_path());
-        }
-    }
-    Arc::new(reg)
+    Arc::new(claurst_api::ModelRegistry::cached())
 }
 
-/// Whether the cache file is fresh enough to skip refreshing.
-fn cache_is_fresh(path: &std::path::Path, ttl: std::time::Duration) -> bool {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(_) => return false,
-    };
-    let mtime = match meta.modified() {
-        Ok(t) => t,
-        Err(_) => return false,
-    };
-    match mtime.elapsed() {
-        Ok(age) => age < ttl,
-        Err(_) => true, // future mtime → treat as fresh
-    }
-}
-
-/// Background-refresh the models cache from the configured source URL.
-///
-/// Honors:
-/// * `COVEN_CODE_DISABLE_MODELS_FETCH` or
-///   `COVEN_CODE_DISABLE_NONESSENTIAL_TRAFFIC` — skips the network call entirely.
-/// * `COVEN_CODE_MODELS_URL` / `MODELS_DEV_URL` — overrides the source URL.
-/// * 5-minute mtime-based freshness check — avoids hammering models.dev
-///   on every CLI invocation.
 fn spawn_models_cache_refresh() {
-    if claurst_core::traffic_opt_out::traffic_opted_out(
-        claurst_core::traffic_opt_out::DISABLE_MODELS_FETCH_ENV,
-    ) {
-        tracing::debug!(
-            "Model catalog refresh turned off by environment — skipping models.dev refresh"
-        );
-        return;
-    }
-
-    let cache_path = models_cache_path();
-    let legacy_cache_path = models_dev_cache_path();
-    let ttl = std::time::Duration::from_secs(5 * 60);
-
-    if cache_is_fresh(&cache_path, ttl) {
-        tracing::debug!("Models cache fresh — skipping models.dev refresh");
-        return;
-    }
-
-    tokio::spawn(async move {
-        let client = match reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-        {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let url = models_source_url();
-        let resp = match client
-            .get(&url)
-            .header("User-Agent", concat!("Coven/", env!("CARGO_PKG_VERSION")))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                tracing::debug!(?err, "models.dev refresh: network error");
-                return;
-            }
-        };
-        if !resp.status().is_success() {
-            tracing::debug!(status = ?resp.status(), "models.dev refresh: non-2xx");
-            return;
+    tokio::spawn(async {
+        let mut registry = claurst_api::ModelRegistry::cached();
+        if let Err(error) = registry.refresh_from_models_dev().await {
+            tracing::debug!(%error, "Model catalog refresh failed");
         }
-        let text = match resp.text().await {
-            Ok(t) => t,
-            Err(_) => return,
-        };
-        if let Some(parent) = cache_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        // Write canonical path + legacy path so older installs keep working.
-        let _ = std::fs::write(&cache_path, &text);
-        let _ = std::fs::write(&legacy_cache_path, &text);
-        tracing::info!(path = %cache_path.display(), "Models cache refreshed from {}", url);
     });
 }
 
@@ -1721,12 +1650,14 @@ async fn refresh_provider_runtime_state(
     remove_file_if_exists(&claurst_core::oauth::OAuthTokens::token_file_path())
         .await
         .context("Failed to clear OAuth token cache")?;
-    remove_file_if_exists(&models_cache_path())
+    remove_file_if_exists(&claurst_api::ModelRegistry::cache_file())
         .await
         .context("Failed to clear model cache")?;
-    remove_file_if_exists(&models_dev_cache_path())
-        .await
-        .context("Failed to clear legacy model cache")?;
+    remove_file_if_exists(
+        &claurst_api::ModelRegistry::cache_file().with_file_name("models_dev.json"),
+    )
+    .await
+    .context("Failed to clear legacy model cache")?;
 
     let mut settings = Settings::load()
         .await
@@ -1817,10 +1748,40 @@ async fn reload_anthropic_runtime_state(
     })
 }
 
+/// Apply CLI overrides before resolving auth, including a provider prefix that
+/// overrides the provider saved in settings.
+fn apply_model_options(
+    config: &mut Config,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> anyhow::Result<()> {
+    use claurst_core::ProviderId;
+    if let Some(provider) = provider.map(ProviderId::canonical) {
+        if let Some((prefix, _)) = model.and_then(ProviderId::split_model) {
+            anyhow::ensure!(
+                prefix == provider,
+                "--provider {provider} conflicts with --model provider {prefix}"
+            );
+        }
+        if model.is_none() && provider != config.selected_provider_id() {
+            config.model = None;
+        }
+        config.provider = Some(provider.to_owned());
+    }
+    if let Some(model) = model {
+        config.model = Some(model.to_owned());
+    }
+    normalize_provider_from_model(config);
+    Ok(())
+}
+
 fn normalize_provider_from_model(config: &mut Config) {
-    if let Some(model) = config.model.as_deref() {
-        if let Some((provider, _)) = model.split_once('/') {
-            config.provider = Some(provider.to_string());
+    if let Some(model) = &config.model {
+        if let Some((provider, id)) = claurst_core::ProviderId::split_model(model) {
+            config.provider = Some(provider.to_owned());
+            if !model.starts_with(provider) {
+                config.model = Some(format!("{provider}/{id}"));
+            }
         }
     }
 }
@@ -3326,6 +3287,17 @@ struct LedgerRegistrations {
 /// also slow to take the request itself.
 const LEDGER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long the exit waits for the completions once they are sent (#580):
+/// the 2 s the engine gives a busy daemon elsewhere (the reachability
+/// probe, the health reads around a registration). A daemon on a local
+/// socket answers a completion in milliseconds. Past this the exit goes on
+/// without the answer; whether the daemon still records the completion
+/// depends on it finishing before the connection closes, and a row it never
+/// records stays `running`, as against a daemon that is down. A quit is
+/// therefore delayed by the daemon by at most this plus
+/// [`LEDGER_EXIT_WAIT`], however it behaves.
+const LEDGER_COMPLETION_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl LedgerRegistrations {
     /// Send a registration for session `id` off the UI thread and show it
     /// as waiting for its answer. `register` is the blocking daemon call.
@@ -3340,7 +3312,10 @@ impl LedgerRegistrations {
         use claurst_tui::application::SessionOwnership;
 
         let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
-        tokio::task::spawn_blocking(move || {
+        // A thread of its own, not the runtime's blocking pool: the runtime
+        // waits for that pool when it shuts down, so a registration still
+        // waiting for a silent daemon would hold the process at exit (#580).
+        std::thread::spawn(move || {
             let _ = answer_tx.send(register().into());
         });
         self.answer = Some(answer_rx);
@@ -3395,9 +3370,9 @@ impl LedgerRegistrations {
     /// A registration still in flight gets up to `wait` to finish first;
     /// if it has not, the completions go out anyway and one may reach the
     /// daemon ahead of its registration. The completions run side by side,
-    /// so a daemon that accepts and never answers delays the exit by one
-    /// request timeout, however many ids there are. `complete` is the
-    /// blocking daemon call.
+    /// and the exit waits for them for [`LEDGER_COMPLETION_WAIT`] at most,
+    /// however many ids there are and however the daemon behaves. `complete`
+    /// is the blocking daemon call.
     async fn complete_all(
         self,
         wait: std::time::Duration,
@@ -3407,16 +3382,152 @@ impl LedgerRegistrations {
             let _ = tokio::time::timeout(wait, answer).await;
         }
         let complete = Arc::new(complete);
-        let completions: Vec<_> = self
-            .sent
-            .into_iter()
-            .map(|id| {
-                let complete = Arc::clone(&complete);
-                tokio::task::spawn_blocking(move || complete(&id))
-            })
-            .collect();
-        for completion in completions {
-            let _ = completion.await;
+        // Each completion holds a sender; once every one has returned (or
+        // given up) the channel closes.
+        let (running, mut finished) = tokio::sync::mpsc::channel::<()>(1);
+        for id in self.sent {
+            let complete = Arc::clone(&complete);
+            let running = running.clone();
+            // Threads of their own, not the runtime's blocking pool, which
+            // the runtime waits for when it shuts down.
+            std::thread::spawn(move || {
+                complete(&id);
+                drop(running);
+            });
+        }
+        drop(running);
+        let _ = tokio::time::timeout(LEDGER_COMPLETION_WAIT, finished.recv()).await;
+    }
+}
+
+/// How long a daemon listing may run before the loop says it is waiting.
+/// A daemon that answers at all answers well within this, so a healthy one
+/// shows no notice.
+const DAEMON_LISTING_NOTICE_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The one Coven daemon listing (`/coven sessions`, `/coven familiars`,
+/// `/familiar list`) running off the UI loop's thread (#580), until its
+/// answer lands. A second listing started meanwhile is not sent: against a
+/// daemon that never answers, every one would wait out its whole request
+/// timeout.
+#[derive(Default)]
+struct DaemonListings {
+    pending: Option<PendingListing>,
+}
+
+struct PendingListing {
+    command: &'static str,
+    started: std::time::Instant,
+    /// The waiting notice, once shown.
+    notice: Option<String>,
+    /// The notices saying a later listing was not sent because of this one.
+    refusals: Vec<String>,
+    answer: std::sync::mpsc::Receiver<Result<String, String>>,
+}
+
+impl PendingListing {
+    /// Take down the notices about this listing: once it has landed or been
+    /// forgotten, none of them is true any more.
+    fn clear_notices(self, app: &mut claurst_tui::App) {
+        app.notifications.notifications.retain(|shown| {
+            self.notice.as_deref() != Some(shown.message.as_str())
+                && !self.refusals.contains(&shown.message)
+        });
+    }
+}
+
+impl DaemonListings {
+    /// Forget a listing still waiting, and its notice, when the transcript
+    /// it was typed into is replaced: its answer would land in another one.
+    fn forget(&mut self, app: &mut claurst_tui::App) {
+        if let Some(pending) = self.pending.take() {
+            pending.clear_notices(app);
+        }
+    }
+
+    /// Run `listing`, the blocking daemon call for `command`, on a thread of
+    /// its own, unless another listing is still waiting.
+    fn start(
+        &mut self,
+        app: &mut claurst_tui::App,
+        command: &'static str,
+        listing: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        use claurst_tui::notifications::NotificationKind;
+
+        if let Some(pending) = &mut self.pending {
+            // Short enough for the toast (about 40 columns) in both renderers.
+            let refusal = format!("Not sent; waiting on {}", pending.command);
+            if !pending.refusals.contains(&refusal) {
+                pending.refusals.push(refusal.clone());
+            }
+            app.push_notification(NotificationKind::Warning, refusal, Some(5));
+            return;
+        }
+        let (answer_tx, answer) = std::sync::mpsc::channel();
+        // Not the runtime's blocking pool, which the runtime waits for at
+        // exit: a listing may still be waiting for the daemon then.
+        std::thread::spawn(move || {
+            let _ = answer_tx.send(listing());
+        });
+        self.pending = Some(PendingListing {
+            command,
+            started: std::time::Instant::now(),
+            notice: None,
+            refusals: Vec::new(),
+            answer,
+        });
+    }
+
+    /// Show the listing's outcome once it has landed, and say the daemon is
+    /// being waited for once it has taken longer than
+    /// [`DAEMON_LISTING_NOTICE_AFTER`]. While `turn_running`, an answer that
+    /// has landed waits too: slash command output never lands between a
+    /// prompt and its reply.
+    fn settle(&mut self, app: &mut claurst_tui::App, now: std::time::Instant, turn_running: bool) {
+        use claurst_tui::notifications::NotificationKind;
+        use std::sync::mpsc::TryRecvError;
+
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        let answer = if turn_running {
+            Err(TryRecvError::Empty)
+        } else {
+            pending.answer.try_recv()
+        };
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(TryRecvError::Disconnected) => {
+                Err(format!("{} stopped without an answer", pending.command))
+            }
+            Err(TryRecvError::Empty) => {
+                if pending.notice.is_none()
+                    && now.saturating_duration_since(pending.started) >= DAEMON_LISTING_NOTICE_AFTER
+                {
+                    // Short enough for the toast in both renderers.
+                    let notice = format!("Waiting for Coven: {}", pending.command);
+                    app.push_notification(NotificationKind::Info, notice.clone(), None);
+                    pending.notice = Some(notice);
+                }
+                return;
+            }
+        };
+        if let Some(pending) = self.pending.take() {
+            let handoff = pending.command == "/familiar handoff";
+            pending.clear_notices(app);
+            if handoff {
+                let (kind, text) = match answer {
+                    Ok(text) => (NotificationKind::Info, text),
+                    Err(text) => (NotificationKind::Warning, text),
+                };
+                app.push_notification(kind, text, Some(5));
+                return;
+            }
+        }
+        match answer {
+            Ok(message) => app.push_message(claurst_core::types::Message::assistant(message)),
+            Err(error) => app.show_command_error(format!("Error: {error}")),
         }
     }
 }
@@ -4093,12 +4204,15 @@ async fn run_interactive(
         })
     };
     cmd_ctx.mcp_auth_runner = Some(mcp_auth_runner.clone());
+    let mut selected_account = None;
     let mut work_goal_read: Option<(std::time::Instant, String)> = None;
     let mut memory_poll = MemoryPoll::default();
+    let mut daemon_listings = DaemonListings::default();
     let mut settings_screen_was_open = false;
     // When the loop last saw a permission panel open, or closed one; cleared
     // when a turn ends. See `open_permission_panel`.
     let mut panel_last_open: Option<std::time::Instant> = None;
+    let mut update_version = None;
     'main: loop {
         if let Some(log) = &diagnostic_log {
             if let Some(snapshot) = log.take_snapshot() {
@@ -4153,6 +4267,12 @@ async fn run_interactive(
             &mut memory_poll,
             spawn_memory_read,
         );
+        let turn_running = app.is_streaming || current_query.is_some();
+        app.agents_menu.settle_badges();
+        daemon_listings.settle(&mut app, std::time::Instant::now(), turn_running);
+        if let Some(handoff) = app.pending_handoff.take() {
+            daemon_listings.start(&mut app, "/familiar handoff", move || handoff.deliver());
+        }
 
         if app.next_shell.take_suspend_request() {
             suspend_job(&mut terminal, &mut app, renderer)?;
@@ -4232,6 +4352,7 @@ async fn run_interactive(
             None
         };
 
+        let auto_submit = synthetic_event.is_some();
         let evt_opt: Option<Event> = if let Some(e) = synthetic_event {
             Some(e)
         } else if let Some(k) = app.take_pending_key() {
@@ -4290,8 +4411,18 @@ async fn run_interactive(
                     // `any_modal_open` also counts passive banners that render
                     // as overlays but never take a keystroke, and those would
                     // silently eat Enter and strand the conversation.
-                    let any_dialog_open = app.any_blocking_modal_open();
-                    if key.code == KeyCode::Enter && app.is_streaming && !any_dialog_open {
+                    let submit_enter = key.code == KeyCode::Enter
+                        && !app.any_blocking_modal_open()
+                        && (auto_submit || !app.vim_line_open());
+                    if submit_enter && (app.is_streaming || current_query.is_some()) {
+                        let (name, args) = claurst_tui::input::parse_slash_command(&app.prompt_input.text);
+                        if args.is_empty() && (name.eq_ignore_ascii_case("update") || name.eq_ignore_ascii_case("upgrade")) {
+                            app.take_input();
+                            app.show_command_error("Wait for the current response to finish before running /update.".to_string());
+                            continue;
+                        }
+                    }
+                    if submit_enter && app.is_streaming {
                         // Queue the message: it will auto-submit once the
                         // current turn finishes (issue #149).
                         let input = app.take_input();
@@ -4312,7 +4443,7 @@ async fn run_interactive(
                         }
                         continue;
                     }
-                    if key.code == KeyCode::Enter && !app.is_streaming && !any_dialog_open {
+                    if submit_enter && !app.is_streaming {
                         // A plain Enter on an empty prompt opens the latest completed
                         // response reader. Route it through App before take_input(),
                         // which would otherwise consume the key as a no-op.
@@ -4512,7 +4643,13 @@ async fn run_interactive(
 
                             match cli_result {
                                 Some(CommandResult::Exit) => break 'main,
+                                Some(CommandResult::InstallUpdate(version)) => {
+                                    update_version = Some(version);
+                                    break 'main;
+                                }
                                 Some(CommandResult::ClearConversation) => {
+                                    base_query_config.cli_session = Default::default();
+                                    daemon_listings.forget(&mut app);
                                     replace_conversation(
                                         &mut session_scope,
                                         Vec::new(),
@@ -4523,6 +4660,8 @@ async fn run_interactive(
                                     app.status_message = Some("Conversation cleared.".to_string());
                                 }
                                 Some(CommandResult::SetMessages(new_msgs)) => {
+                                    base_query_config.cli_session = Default::default();
+                                    daemon_listings.forget(&mut app);
                                     let removed = messages.len().saturating_sub(new_msgs.len());
                                     replace_conversation(
                                         &mut session_scope,
@@ -4559,7 +4698,9 @@ async fn run_interactive(
                                         Some("Select what to import from ~/.claude.".to_string());
                                 }
                                 Some(CommandResult::ResumeSession(resumed_session)) => {
+                                    daemon_listings.forget(&mut app);
                                     session_scope.advance();
+                                    base_query_config.cli_session = Default::default();
                                     session = resumed_session;
                                     app.enter_session_scope(&session.id);
                                     messages = session.messages.clone();
@@ -4689,6 +4830,11 @@ async fn run_interactive(
                                         server_name, auth_url, redirect_uri
                                     ));
                                 }
+                                Some(CommandResult::DaemonListing(listing)) => {
+                                    daemon_listings.start(&mut app, listing.command(), move || {
+                                        listing.run()
+                                    });
+                                }
                                 Some(CommandResult::Message(msg)) => {
                                     // Suppress text output when TUI already opened an
                                     // overlay for this command (e.g. /stats opens dialog
@@ -4702,6 +4848,9 @@ async fn run_interactive(
                                 Some(CommandResult::ConfigChange(new_cfg)) => {
                                     let mut applied_cfg = new_cfg;
                                     normalize_provider_from_model(&mut applied_cfg);
+                                    if applied_cfg.model != cmd_ctx.config.model || applied_cfg.provider != cmd_ctx.config.provider {
+                                        base_query_config.preserve_selected_model = true;
+                                    }
                                     cmd_ctx.config = applied_cfg.clone();
                                     tool_ctx.config = applied_cfg.clone();
                                     app.config = applied_cfg.clone();
@@ -4729,6 +4878,15 @@ async fn run_interactive(
                                 Some(CommandResult::ConfigChangeMessage(new_cfg, msg)) => {
                                     let mut applied_cfg = new_cfg;
                                     normalize_provider_from_model(&mut applied_cfg);
+                                    if cmd_name == "model" && !cmd_args.is_empty() {
+                                        if let Err(error) = Settings::save_model_selection(&applied_cfg) {
+                                            app.show_command_error(format!("Could not save the model selection: {error}"));
+                                            continue;
+                                        }
+                                    }
+                                    if applied_cfg.model != cmd_ctx.config.model || applied_cfg.provider != cmd_ctx.config.provider {
+                                        base_query_config.preserve_selected_model = true;
+                                    }
                                     cmd_ctx.config = applied_cfg.clone();
                                     tool_ctx.config = applied_cfg.clone();
                                     // Sync model/provider + fast_mode visual indicator.
@@ -4791,11 +4949,26 @@ async fn run_interactive(
                                     }
                                     terminal = claurst_tui::setup_terminal(renderer)?;
                                 }
+                                Some(CommandResult::SwitchAccount { provider, id }) => {
+                                    if app.is_streaming || current_query.is_some() {
+                                        app.show_command_error(
+                                            "Wait for the current response to finish before switching accounts."
+                                                .to_string(),
+                                        );
+                                    } else {
+                                        selected_account = Some((provider, id));
+                                        break 'main;
+                                    }
+                                }
                                 Some(CommandResult::StartLoginForProvider {
                                     provider,
                                     login_with_claude_ai,
                                     label,
                                 }) => {
+                                    if app.is_streaming || current_query.is_some() {
+                                        app.show_command_error("Wait for the current response to finish before signing in.".into());
+                                        continue;
+                                    }
                                     claurst_tui::restore_terminal(&mut terminal).ok();
                                     if provider == claurst_core::accounts::PROVIDER_CODEX {
                                         let (tx, mut rx) =
@@ -4830,8 +5003,13 @@ async fn run_interactive(
                                                 break 'main;
                                             }
                                             Err(e) => {
-                                                eprintln!("\nCodex login failed: {}", e);
+                                                app.show_command_error(format!("Codex login failed: {e}"));
                                             }
+                                        }
+                                    } else if login_with_claude_ai {
+                                        match claude_subscription::login(label.as_deref()).await {
+                                            Ok(id) => app.status_message = Some(format!("Claude CLI signed in. Select anthropic/{id} for a familiar.")),
+                                            Err(error) => app.show_command_error(error.to_string()),
                                         }
                                     } else {
                                         match oauth_flow::run_oauth_login_flow_with_label(
@@ -5315,6 +5493,9 @@ async fn run_interactive(
                     if app.handle_key_event(key) {
                         app.pending_auto_submit = true;
                     }
+                    if app.config.model != cmd_ctx.config.model || app.config.provider != cmd_ctx.config.provider {
+                        base_query_config.preserve_selected_model = true;
+                    }
                     cmd_ctx.config = app.config.clone();
                     tool_ctx.config = app.config.clone();
                     if let Some(manager) = tool_ctx.permission_manager.as_ref() {
@@ -5344,6 +5525,10 @@ async fn run_interactive(
                             tools_arc =
                                 filter_tools_for_hosted_review(all_tools_arc.clone(), &cmd_ctx.config);
                         }
+                    }
+                    if app.rewind_confirmed_at.is_some() {
+                        base_query_config.cli_session = Default::default();
+                        daemon_listings.forget(&mut app);
                     }
                     adopt_in_app_rewind(&mut session_scope, &mut app, &mut messages, &mut session);
                 }
@@ -5872,13 +6057,7 @@ async fn run_interactive(
         // Drain background model-fetch results (non-blocking).
         if let Some(ref mut rx) = app.model_fetch_rx {
             match rx.try_recv() {
-                // An empty listing must not blank out the options the picker
-                // was seeded with (curated/registry list) — keep them shown.
-                Ok(Ok(entries)) if entries.is_empty() => {
-                    app.model_picker.loading_models = false;
-                    app.model_fetch_rx = None;
-                }
-                Ok(Ok(entries)) => {
+                Ok(Ok(Some(live))) => {
                     let provider = app
                         .model_picker_provider_id
                         .clone()
@@ -5890,14 +6069,25 @@ async fn run_interactive(
                         .strip_prefix(&provider_prefix)
                         .unwrap_or(app.model_name.as_str())
                         .to_string();
-                    app.model_picker.set_models(entries);
-                    for m in &mut app.model_picker.models {
+                    let mut entries = claurst_tui::model_picker::models_for_provider_from_registry(
+                        &provider,
+                        &app.model_registry,
+                        Some(live),
+                        &app.config,
+                    );
+                    for m in &mut entries {
                         m.is_current = m.id == current;
                     }
+                    app.model_picker.set_models(entries);
                     app.model_picker.loading_models = false;
                     app.model_fetch_rx = None;
                 }
-                Ok(Err(())) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                Ok(Err(error)) => {
+                    app.status_message = Some(error);
+                    app.model_picker.loading_models = false;
+                    app.model_fetch_rx = None;
+                }
+                Ok(Ok(None)) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     app.model_picker.loading_models = false;
                     app.model_fetch_rx = None;
                 }
@@ -5934,44 +6124,21 @@ async fn run_interactive(
             // alias; registry lookups are exact-match on "codex".
             let provider_id_str =
                 claurst_api::registry::canonical_provider_id(&provider_id_str).to_string();
-            let mut fetch_spawned = false;
-            if let Some(ref registry) = app.provider_registry {
-                let pid = claurst_core::ProviderId::new(&provider_id_str);
-                if let Some(provider) = registry.get(&pid) {
-                    let provider = provider.clone();
-                    let (tx, rx) = tokio::sync::mpsc::channel(1);
-                    app.model_fetch_rx = Some(rx);
-                    app.model_picker.loading_models = true;
-                    tokio::spawn(async move {
-                        match provider.list_models().await {
-                            Ok(models) => {
-                                let entries: Vec<claurst_tui::model_picker::ModelEntry> = models
-                                    .into_iter()
-                                    .map(|m| claurst_tui::model_picker::ModelEntry {
-                                        id: m.id.to_string(),
-                                        display_name: m.name.clone(),
-                                        description:
-                                            claurst_tui::model_picker::format_context_window(
-                                                m.context_window,
-                                            ),
-                                        is_current: false,
-                                    })
-                                    .collect();
-                                let _ = tx.send(Ok(entries)).await;
-                            }
-                            Err(_) => {
-                                let _ = tx.send(Err(())).await;
-                            }
-                        }
-                    });
-                    fetch_spawned = true;
-                }
-            }
-            // No fetch is running (provider missing from the registry) —
-            // stop the spinner so the seeded model list stays usable.
-            if !fetch_spawned {
-                app.model_picker.loading_models = false;
-            }
+            let config = app.config.clone();
+            let familiar = base_query_config.agent_name.clone();
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            app.model_fetch_rx = Some(rx);
+            app.model_picker.loading_models = true;
+            tokio::spawn(async move {
+                let live = claurst_api::model_inventory::discover(
+                    &config,
+                    &provider_id_str,
+                    familiar.as_deref(),
+                )
+                .await
+                .map_err(|error| error.to_string());
+                let _ = tx.send(live).await;
+            });
         }
 
         // Refresh task list if the overlay is visible.
@@ -6583,6 +6750,14 @@ async fn run_interactive(
         }
     }
 
+    let terminal_result = terminal_result.map_err(anyhow::Error::from).and_then(|()| {
+        if let Some((provider, id)) = selected_account {
+            claurst_core::accounts::AccountRegistry::load().switch_to(&provider, &id)?;
+            println!("Account selected. Relaunch Coven Code to use it.");
+        }
+        Ok(())
+    });
+
     // Mark every session this process sent a registration for complete in the
     // Coven daemon ledger (best-effort, opt-in). The ids were captured at
     // registration time: session.id may have been rebound by a mid-run
@@ -6594,6 +6769,9 @@ async fn run_interactive(
         .await;
 
     terminal_result?;
+    if let Some(version) = update_version {
+        upgrade::run_upgrade(&["--version".to_string(), version]).await?;
+    }
     Ok(())
 }
 
@@ -6604,17 +6782,30 @@ async fn run_interactive(
 // Called before Cli::parse() so it doesn't conflict with positional `prompt`.
 //
 // Usage:
-//   claude auth login [--console]   — Anthropic OAuth with a configured Coven Code client
+//   coven-code auth login [--label NAME] — Named Claude CLI subscription profile
 //   claude auth logout              — Clear stored credentials
 //   claude auth status [--json]     — Show authentication status
 
 async fn handle_auth_command(args: &[String]) -> anyhow::Result<()> {
     match args.first().map(|s| s.as_str()) {
+        Some("login")
+            if args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "-h" | "--help")) =>
+        {
+            println!("Usage: coven-code auth login [--label NAME] [--console]");
+            println!("Sign in with Claude Code. Use --console for an Anthropic Console API key.");
+        }
         Some("login") => {
             // --console flag selects the Console OAuth flow (creates an API key)
-            // Default (no flag) uses the Claude.ai flow (Bearer token)
+            // Subscription sign-in belongs to the installed Claude CLI.
             let login_with_claude_ai = !args.iter().any(|a| a == "--console");
             let label = extract_label_flag(args);
+            if login_with_claude_ai {
+                let id = claude_subscription::login(label.as_deref()).await?;
+                println!("Claude CLI signed in. Select anthropic/{id} for a familiar.");
+                return Ok(());
+            }
             println!("Starting authentication...");
             match oauth_flow::run_oauth_login_flow_with_label(
                 login_with_claude_ai,
@@ -6702,7 +6893,7 @@ async fn handle_auth_command(args: &[String]) -> anyhow::Result<()> {
 fn print_auth_usage() {
     eprintln!("Usage: coven-code auth <subcommand>");
     eprintln!(
-        "  login [--console] [--label <name>]   Authenticate with a configured Coven OAuth client"
+        "  login [--console] [--label <name>]   Sign in with Claude CLI (use --console for an API key)"
     );
     eprintln!("  logout                                Remove the active account's credentials");
     eprintln!("  status [--json]                       Show authentication status");
@@ -6970,8 +7161,33 @@ fn format_provider_name(provider_id: &str) -> String {
 /// Print current auth status, then exit with code 0 (logged in) or 1 (not logged in).
 async fn auth_status(json_output: bool) {
     let settings = Settings::load().await.unwrap_or_default();
-    let config = &settings.config;
+    let config = settings.effective_config();
     let active_provider = config.selected_provider_id();
+    if active_provider == claurst_core::ProviderId::ANTIGRAVITY {
+        use claurst_api::LlmProvider;
+        let accessible = matches!(
+            claurst_api::providers::AntigravityProvider::new()
+                .health_check()
+                .await,
+            Ok(claurst_api::provider_types::ProviderStatus::Healthy)
+        );
+        if json_output {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "loggedIn": accessible,
+                    "authMethod": "agy_cli",
+                    "apiProvider": "Antigravity",
+                    "billing": "External"
+                })
+            );
+        } else if accessible {
+            println!("Antigravity CLI can access its model list. Sign-in is managed by agy.");
+        } else {
+            println!("Antigravity CLI could not list models. Run agy to check sign-in.");
+        }
+        std::process::exit(i32::from(!accessible));
+    }
     let provider_cfg = config
         .provider_configs
         .get(active_provider)
@@ -7263,6 +7479,30 @@ fn remote_connection_notification(session_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_catalog_model_options_preserve_explicit_runtime_and_unknown_ids() {
+        let mut config = Config {
+            provider: Some("anthropic".into()),
+            model: Some("claude-old".into()),
+            ..Default::default()
+        };
+        apply_model_options(&mut config, Some("agy"), None).unwrap();
+        assert_eq!(config.selected_provider_id(), "antigravity");
+        assert_eq!(config.effective_model(), "default");
+        apply_model_options(&mut config, Some("agy"), Some("vendor/preview")).unwrap();
+        assert_eq!(config.effective_model(), "vendor/preview");
+        assert_eq!(config.selected_provider_id(), "antigravity");
+        apply_model_options(&mut config, None, Some("codex/vendor/preview")).unwrap();
+        assert_eq!(config.selected_provider_id(), "codex");
+        assert_eq!(config.model.as_deref(), Some("codex/vendor/preview"));
+        assert!(apply_model_options(&mut config, Some("codex"), Some("agy/preview")).is_err());
+        apply_model_options(&mut config, None, Some("agy/vendor/new-model")).unwrap();
+        assert_eq!(
+            config.model.as_deref(),
+            Some("antigravity/vendor/new-model")
+        );
+    }
 
     #[tokio::test]
     async fn scoped_forwarder_delivers_every_event_in_order_under_backpressure() {
@@ -9567,6 +9807,224 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(100));
         assert_eq!(*log.lock().unwrap(), ["complete session-a"]);
         drop(release);
+    }
+
+    /// #580: a daemon listing runs off the loop's thread. Starting one
+    /// returns at once and the loop's own steps keep returning while it
+    /// waits; after [`DAEMON_LISTING_NOTICE_AFTER`] a notice says what is
+    /// waited for; a second listing meanwhile is not run; the answer lands as
+    /// the command's message and takes the notice away.
+    #[test]
+    fn a_daemon_listing_waits_off_the_loop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let mut app = claurst_tui::app::App::new(
+            claurst_core::config::Config::default(),
+            claurst_core::cost::CostTracker::new(),
+        );
+        let mut listings = DaemonListings::default();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        listings.start(&mut app, "/coven sessions", move || {
+            let _ = held.recv_timeout(Duration::from_secs(5));
+            Ok("the daemon's sessions".to_string())
+        });
+        listings.settle(&mut app, Instant::now(), false);
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "starting and checking a listing took {:?}",
+            started.elapsed()
+        );
+        assert!(app.notifications.current().is_none(), "no notice at once");
+
+        listings.settle(
+            &mut app,
+            Instant::now() + DAEMON_LISTING_NOTICE_AFTER,
+            false,
+        );
+        let notice = app.notifications.current().expect("a waiting notice");
+        assert_eq!(
+            notice.message, "Waiting for Coven: /coven sessions",
+            "the notice fits the toast"
+        );
+
+        let second_ran = Arc::new(AtomicBool::new(false));
+        {
+            let second_ran = Arc::clone(&second_ran);
+            listings.start(&mut app, "/coven familiars", move || {
+                second_ran.store(true, Ordering::Release);
+                Ok(String::new())
+            });
+        }
+        assert_eq!(
+            app.notifications
+                .current()
+                .map(|shown| shown.message.as_str()),
+            Some("Not sent; waiting on /coven sessions"),
+            "the refusal fits the toast"
+        );
+
+        // An answer that lands while a turn runs waits for the turn to end.
+        release.send(()).unwrap();
+        let held_until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < held_until {
+            listings.settle(&mut app, Instant::now(), true);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(listings.pending.is_some(), "the answer landed mid-turn");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while listings.pending.is_some() {
+            assert!(Instant::now() < deadline, "the listing never landed");
+            listings.settle(&mut app, Instant::now(), false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.messages.last().map(|message| message.get_all_text()),
+            Some("the daemon's sessions".to_string())
+        );
+        assert!(
+            !app.notifications
+                .notifications
+                .iter()
+                .any(|shown| shown.message.starts_with("Waiting for Coven")
+                    || shown.message.starts_with("Not sent;")),
+            "the waiting notice and the refusal are gone"
+        );
+        assert!(
+            !second_ran.load(Ordering::Acquire),
+            "the second listing ran"
+        );
+
+        // A failed listing is the command's error, and the next one runs.
+        listings.start(&mut app, "/coven familiars", || {
+            Err("Coven daemon offline. Try `/coven daemon start`.".to_string())
+        });
+        while listings.pending.is_some() {
+            assert!(Instant::now() < deadline, "the listing never landed");
+            listings.settle(&mut app, Instant::now(), false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Error: Coven daemon offline. Try `/coven daemon start`.")
+        );
+
+        // A listing still waiting when the transcript is replaced is
+        // forgotten with its notice; the next listing runs.
+        let (_release, held) = std::sync::mpsc::channel::<()>();
+        listings.start(&mut app, "/coven sessions", move || {
+            let _ = held.recv_timeout(Duration::from_secs(5));
+            Ok("late sessions".to_string())
+        });
+        listings.settle(
+            &mut app,
+            Instant::now() + DAEMON_LISTING_NOTICE_AFTER,
+            false,
+        );
+        let waiting = |app: &claurst_tui::app::App| {
+            app.notifications
+                .notifications
+                .iter()
+                .any(|shown| shown.message.starts_with("Waiting for Coven"))
+        };
+        assert!(waiting(&app), "a waiting notice");
+        listings.forget(&mut app);
+        assert!(listings.pending.is_none());
+        assert!(!waiting(&app), "the waiting notice is gone");
+        let count = app.messages.len();
+        listings.start(&mut app, "/coven familiars", || Ok("familiars".to_string()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while listings.pending.is_some() {
+            assert!(Instant::now() < deadline, "the listing never landed");
+            listings.settle(&mut app, Instant::now(), false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.messages.len(), count + 1);
+        assert_eq!(
+            app.messages.last().map(|message| message.get_all_text()),
+            Some("familiars".to_string())
+        );
+    }
+
+    /// #580: a completion the daemon never answers holds the exit only for
+    /// a short, fixed time.
+    #[tokio::test]
+    async fn exit_waits_a_bounded_time_for_an_unanswered_completion() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        let mut app = claurst_tui::app::App::new(
+            claurst_core::config::Config::default(),
+            claurst_core::cost::CostTracker::new(),
+        );
+        let mut ledger = LedgerRegistrations::default();
+        ledger.register(&mut app, "session-a", || Ok(None));
+        settle_ledger(&mut ledger, &mut app).await;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let started = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            ledger.complete_all(Duration::from_millis(100), move |_| {
+                let _ = held.lock().unwrap().recv();
+            }),
+        )
+        .await
+        .expect("the exit waited for a completion that never answers");
+        let elapsed = started.elapsed();
+        drop(release);
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "the exit waited {elapsed:?} for the completion"
+        );
+    }
+
+    /// #580: neither a registration still in flight nor a completion the
+    /// daemon never answers keeps the runtime, and so the process, alive
+    /// once the exit has stopped waiting for them.
+    #[test]
+    fn daemon_ledger_calls_do_not_hold_the_runtime_at_exit() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut app = claurst_tui::app::App::new(
+            claurst_core::config::Config::default(),
+            claurst_core::cost::CostTracker::new(),
+        );
+        let (release_registration, registration) = std::sync::mpsc::channel::<()>();
+        let (release_completion, completion) = std::sync::mpsc::channel::<()>();
+        let completion = Mutex::new(completion);
+        runtime.block_on(async {
+            let mut ledger = LedgerRegistrations::default();
+            ledger.register(&mut app, "session-a", move || {
+                let _ = registration.recv_timeout(Duration::from_secs(8));
+                Err("no answer".to_string())
+            });
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                ledger.complete_all(Duration::from_millis(100), move |_| {
+                    let _ = completion
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(8));
+                }),
+            )
+            .await;
+        });
+        let started = Instant::now();
+        drop(runtime);
+        let elapsed = started.elapsed();
+        drop((release_registration, release_completion));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the runtime waited {elapsed:?} for daemon calls at exit"
+        );
     }
 
     #[test]

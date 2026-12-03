@@ -94,6 +94,9 @@ export function render() {
   }
 }</code></pre>
 
+    <h3>Reactive compaction</h3>
+    <p>With <code>COVEN_CODE_FEATURE_REACTIVE_COMPACT=1</code>, a streamed turn can summarize history older than the newest ten messages when input-token usage reaches 90% of the context window. At 97% usage emergency collapse takes priority, including for short conversations.</p>
+
     <h2>Next Appearance</h2>
     <p><code>nextAppearance</code> changes how the Next renderer (<code>COVEN_CODE_UI=next</code>) draws, and nothing else: no value reaches permissions, providers, identity or stored state. Classic ignores it. An invalid value falls back to its default and stays in the file, and so does any key this version does not know.</p>
     <table>
@@ -108,7 +111,8 @@ export function render() {
       </tbody>
     </table>
     <p>The top-level <code>reduceMotion</code> setting makes Next's activity indicator static. The <code>work</code> and <code>inspect</code> layouts open the inspector only while the terminal is 120x32 or larger.</p>
-    <p>Under Next, <code>/config appearance</code> (or <code>/settings appearance</code>) lists these settings. <code>/config appearance &lt;setting&gt; &lt;value&gt;</code> previews one at once without writing anything; <code>save</code> keeps the preview, <code>revert</code> drops it, and <code>reset</code> previews the defaults. A save changes only the settings you previewed; every other setting keeps its effect, and keys this version does not know are kept. A settings file that cannot be read as settings is refused and left alone. Project settings can set these keys too and win inside that folder; a save tells you when one does.</p>
+    <p>Under Next, <code>/config appearance</code> (or <code>/settings appearance</code>) lists these settings. <code>/config appearance &lt;setting&gt; &lt;value&gt;</code> previews one at once without writing anything; <code>save</code> keeps the preview, <code>revert</code> drops it, and <code>reset</code> previews the defaults for the six <code>nextAppearance</code> settings and preserves the current <code>reduceMotion</code> choice, including an unsaved preview. A save changes only the settings you previewed; every other setting keeps its effect, and keys this version does not know are kept. A settings file that cannot be read as settings is refused and left alone.</p>
+    <p>Project values for the six <code>nextAppearance</code> settings take precedence inside that folder. On load, reduced motion is enabled if either your user settings or the project settings enable it. A project value of <code>false</code> leaves a user value of <code>true</code> in effect.</p>
 
     <h2>Memory Retention</h2>
     <p>AGENTS.md frontmatter supports lifecycle fields for hosted review memory. <code>expires_at</code> uses <code>YYYY-MM-DD</code> and always wins over retention defaults. <code>retention_class</code> can be <code>standard</code> (no automatic expiry), <code>short_lived</code> (30 days from <code>created_at</code>), <code>security</code> (90 days), or <code>legal_hold</code> (no automatic expiry and requires <code>--force</code> for operator expiry/deletion).</p>

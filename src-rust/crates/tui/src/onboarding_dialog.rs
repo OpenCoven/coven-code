@@ -145,29 +145,32 @@ pub fn render_onboarding_dialog(frame: &mut Frame, state: &OnboardingDialogState
     }
 }
 
-/// A provider entry on the setup page.
-///
-/// Coven Code supports two providers: Claude (Anthropic) and Codex. Claude
-/// leads, then Codex.
-struct ProviderEntry {
-    name: &'static str,
-    tagline: &'static str,
-    setup: &'static str,
-    setup_suffix: &'static str,
+/// Shared order and connection choices for onboarding and /account connect.
+pub(crate) struct ProviderEntry {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
 }
 
-const PROVIDER_ENTRIES: &[ProviderEntry] = &[
+pub(crate) const PROVIDER_ENTRIES: &[ProviderEntry] = &[
     ProviderEntry {
+        id: "anthropic-cli",
         name: "Claude",
-        tagline: "  Opus · Sonnet · Haiku",
-        setup: "Claude CLI",
-        setup_suffix: "  import existing login",
+        title: "Claude CLI",
+        description: "Use the signed-in Claude Code account",
     },
     ProviderEntry {
+        id: "openai-codex",
         name: "Codex",
-        tagline: "  gpt-5.6 via Codex CLI login",
-        setup: "Codex CLI",
-        setup_suffix: "",
+        title: "Codex CLI",
+        description: "Sign in with ChatGPT",
+    },
+    ProviderEntry {
+        id: claurst_core::ProviderId::ANTIGRAVITY,
+        name: "Google Antigravity",
+        title: "Antigravity CLI",
+        description: "Use the Google account signed in through agy",
     },
 ];
 
@@ -234,17 +237,16 @@ fn render_provider_setup_page(frame: &mut Frame, area: Rect) {
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(entry.tagline, Style::default().fg(dim)),
         ]));
         lines.push(Line::from(vec![
             Span::styled("     › ", Style::default().fg(pink)),
             Span::styled(
-                entry.setup,
+                entry.title,
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(entry.setup_suffix, Style::default().fg(dim)),
+            Span::styled(format!("  {}", entry.description), Style::default().fg(dim)),
         ]));
         if i + 1 < PROVIDER_ENTRIES.len() {
             lines.push(Line::from(Span::styled(
@@ -257,13 +259,19 @@ fn render_provider_setup_page(frame: &mut Frame, area: Rect) {
     lines.extend([
         Line::from(""),
         Line::from(vec![
-            Span::styled("  1·2", Style::default().fg(pink)),
+            Span::styled(
+                format!("  1–{}", PROVIDER_ENTRIES.len()),
+                Style::default().fg(pink),
+            ),
             Span::styled(" or ", Style::default().fg(dim)),
             Span::styled("enter", Style::default().fg(pink)),
             Span::styled(" choose setup · ", Style::default().fg(dim)),
             Span::styled("esc", Style::default().fg(pink)),
             Span::styled(" skip · run ", Style::default().fg(dim)),
-            Span::styled("/connect", Style::default().fg(Color::Rgb(150, 150, 150))),
+            Span::styled(
+                "/account connect",
+                Style::default().fg(Color::Rgb(150, 150, 150)),
+            ),
             Span::styled(" anytime", Style::default().fg(dim)),
         ]),
     ]);
@@ -543,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_setup_renders_free_mode_first_and_neutral_order() {
+    fn model_catalog_onboarding_lists_every_connection_in_numbered_order() {
         let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
         let mut state = OnboardingDialogState::new();
         state.show_provider_setup();
@@ -581,13 +589,17 @@ mod tests {
             let cell = &buffer.content()[title_y * width + esc_x + offset];
             assert_eq!(cell.fg, Color::Red, "provider setup esc hint should be red");
         }
-        // Claude leads, then Codex.
+        // The numbered order also drives the input handler.
         let claude = content.find("Claude").expect("Claude entry missing");
         let codex = content.find("Codex").expect("Codex entry missing");
-        assert!(claude < codex, "Claude should precede Codex");
+        let agy = content
+            .find("Google Antigravity")
+            .expect("Antigravity entry missing");
+        assert!(claude < codex && codex < agy);
+        assert!(content.contains("1–3"));
         assert!(
             content.contains("Claude CLI"),
-            "provider setup should point users at Claude CLI login/import"
+            "provider setup should point users at Claude CLI login"
         );
         assert!(
             content.contains("Codex CLI"),
