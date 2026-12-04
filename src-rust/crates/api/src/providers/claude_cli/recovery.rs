@@ -67,6 +67,29 @@ struct Dispatch<'a> {
 }
 
 impl Dispatch<'_> {
+    fn delivery(&self, frame: &Value) -> Result<bool> {
+        let Some(call) = self.call.as_deref() else {
+            return Ok(false);
+        };
+        let matches_call = frame
+            .pointer("/message/content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| block["type"] == "tool_result" && block["tool_use_id"] == call)
+            });
+        if !matches_call {
+            return Ok(false);
+        }
+        let result = &frame["tool_use_result"];
+        ensure!(
+            result["success"] != false,
+            "The provider refused to resume the saved researcher."
+        );
+        Ok(result["success"] == true && result["resumedAgentId"] == self.target)
+    }
+
     fn decide(&mut self, request: &Value) -> Value {
         let hook = &request["input"];
         if request["callback_id"] == GUARD
@@ -206,22 +229,8 @@ pub async fn resume_research(
                     emit(StreamEvent::ProviderTask(task));
                 }
             }
-            Some("user")
-                if frame["tool_use_result"]["success"] == true
-                    && frame["tool_use_result"]["resumedAgentId"] == target.task_id =>
-            {
-                delivered |= frame
-                    .pointer("/message/content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|blocks| {
-                        blocks.iter().any(|b| {
-                            b["type"] == "tool_result"
-                                && dispatch
-                                    .call
-                                    .as_ref()
-                                    .is_some_and(|id| b["tool_use_id"].as_str() == Some(id))
-                        })
-                    });
+            Some("user") => {
+                delivered |= dispatch.delivery(&frame)?;
             }
             Some("assistant" | "rate_limit_event") => {
                 if let Some(limit) = tasks.limit(&frame) {
@@ -281,6 +290,21 @@ pub async fn resume_research(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_correlated_dispatch_refusal_ends_recovery() {
+        let dispatch = Dispatch {
+            owner: "parent",
+            target: "child",
+            call: Some("call".into()),
+        };
+        let mut frame = json!({"message":{"content":[{"type":"tool_result","tool_use_id":"other"}]},"tool_use_result":{"success":false}});
+        assert!(!dispatch.delivery(&frame).unwrap());
+        frame["message"]["content"][0]["tool_use_id"] = json!("call");
+        assert!(dispatch.delivery(&frame).is_err());
+        frame["tool_use_result"] = json!({"success":true,"resumedAgentId":"child"});
+        assert!(dispatch.delivery(&frame).unwrap());
+    }
 
     fn hook(name: &str, caller: Option<&str>, recipient: &str) -> Value {
         json!({"callback_id":GUARD,"input":{"hook_event_name":"PreToolUse","session_id":"parent","agent_id":caller,"tool_name":name,"tool_use_id":"call","tool_input":{"to":recipient,"message":"unrelated instruction"}}})
