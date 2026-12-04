@@ -196,21 +196,24 @@ using System.Threading.Tasks;
 public sealed class DeadlineFixtureHandler : HttpMessageHandler {
     public int Calls { get; private set; }
 
-    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) {
+    public SlowBodyStream Body { get; private set; }
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) {
         Calls++;
         if (Calls == 1) {
-            await Task.Delay(20, cancellationToken).ConfigureAwait(false);
             var redirect = new HttpResponseMessage(HttpStatusCode.Redirect);
             redirect.Headers.Location = new Uri("/archive", UriKind.Relative);
-            return redirect;
+            return Task.FromResult(redirect);
         }
-        return new HttpResponseMessage(HttpStatusCode.OK) {
-            Content = new StreamContent(new SlowBodyStream())
-        };
+        Body = new SlowBodyStream();
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
+            Content = new StreamContent(Body)
+        });
     }
 }
 
 public sealed class SlowBodyStream : Stream {
+    public bool ReadStarted { get; private set; }
     public override bool CanRead { get { return true; } }
     public override bool CanSeek { get { return false; } }
     public override bool CanWrite { get { return false; } }
@@ -225,7 +228,9 @@ public sealed class SlowBodyStream : Stream {
         return 0;
     }
     public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) {
-        await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+        ReadStarted = true;
+        // Finish even if a regression stops passing the deadline token to the read.
+        await Task.Delay(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
         return 0;
     }
     public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
@@ -242,21 +247,23 @@ $deadlineBoundaries = [pscustomobject]@{
     Download = {
         param([string]$Uri, [string]$OutFile)
         $script:deadlineTempFile = $OutFile
-        Invoke-HttpsDownload $Uri $OutFile $null ([TimeSpan]::FromMilliseconds(150)) $fixtureClient
+        # Allow cold Windows PowerShell to reach the body before the deadline.
+        Invoke-HttpsDownload $Uri $OutFile $null ([TimeSpan]::FromSeconds(2)) $fixtureClient
     }
     Expand = $never
     Install = $never
 }
-$timedOut = $false
+$downloadError = $null
 try {
     Download-And-Install '9.9.9' 'x86_64' $deadlineBoundaries
 } catch {
-    $timedOut = $_.Exception.Message -like '*timed out*'
+    $downloadError = $_.Exception.Message
 } finally {
     $fixtureClient.Dispose()
 }
-if (-not $timedOut -or $fixtureHandler.Calls -ne 2) {
-    throw 'production HTTP redirect and slow body did not time out'
+$bodyRead = $null -ne $fixtureHandler.Body -and $fixtureHandler.Body.ReadStarted
+if ($downloadError -ne 'Download timed out' -or $fixtureHandler.Calls -ne 2 -or -not $bodyRead) {
+    throw "Expected the redirected body read to time out. Handler calls: $($fixtureHandler.Calls); body read started: $bodyRead; error: '$downloadError'"
 }
 if (-not $script:deadlineTempFile -or (Test-Path (Split-Path $script:deadlineTempFile))) {
     throw 'timed out download left its temporary directory behind'

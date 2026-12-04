@@ -17,6 +17,12 @@ Shared `<coven-home>/settings.json` supplies only `model`, `theme`, and
 Command-line overrides apply after settings loading. Which starts use the
 saved permission mode is described under [Permission Modes](#permission-modes).
 
+### Saving an interactive setting
+
+In Classic and Next, saving a field in `/settings` updates that field in the engine-global file. Session-only credentials, CLI overrides, and values inherited from other settings layers stay in the running session.
+
+A failed `/settings` save displays **Not saved. Enter to retry.** A text edit stays open with your input intact. A toggle or choice keeps its last saved value. Correct the JSON in the engine-global `settings.json`, or restore access to read the file and write in its directory, then press Enter on the same setting. The retry reads the current file and applies only your edit.
+
 ### Per-project settings
 
 Coven Code walks from the current directory toward its ancestors, checking
@@ -134,6 +140,8 @@ See [Permission Modes](#permission-modes) for a full description of each value.
 |-----|------|---------|-------------|
 | `auto_compact` | boolean | true | Automatically compact the conversation context when the context window nears capacity. |
 | `compact_threshold` | float | 0.85 | Fraction of the context window that triggers auto-compaction (0.0–1.0). |
+
+With `COVEN_CODE_FEATURE_REACTIVE_COMPACT=1`, a streamed turn checks its input-token usage against the model’s context window. At 90% usage the loop can summarize messages older than the newest ten. A shorter conversation can become eligible on a later turn. At 97% usage emergency collapse takes priority, including for short conversations.
 
 ### System prompt
 
@@ -382,11 +390,11 @@ coven-code --permission-mode bypass-permissions "..."
    output format) ignore the saved mode: without the flag they run in
    `default`.
 
-A value that is not one of the four modes counts as `default`; in engine-global
-settings it also makes the whole file invalid, so its other settings are not
-loaded. Changing the saved mode with the `Config` tool needs the same approval
-as any other write; a session in `bypassPermissions` gives it without asking.
-The settings screen never saves the session's mode.
+An unrecognized permission mode counts as `default`. In engine-global settings it makes the settings file invalid. The settings screen never saves the session's mode.
+
+The model-facing `Config` tool reads settings without prompting. A write to `model`, `max_tokens`, `verbose`, `auto_compact`, or `permission_mode` asks the session's permission handler to authorize the named key and value. In the CLI, Plan always refuses these writes, including those covered by a saved allow rule or approved after the session entered Plan. Outside Plan, an applicable allow rule or explicit bypass can authorize the write. Headless mode refuses writes that need a prompt. ACP sends the decision to the connected client. Rejecting or cancelling a pending request leaves the settings file untouched.
+
+After approval, the tool reloads the engine-global file and updates only the requested field. Other edits made while approval was pending survive, including unknown keys. With no explicit provider configured, a saved provider-qualified model such as `codex/gpt-5.4` selects that provider in a fresh process.
 
 `/config import` reloads your engine-global settings into the open session
 under the same rule. A mode chosen at launch (`--permission-mode` or
@@ -562,8 +570,7 @@ plugins simultaneously.
 
 ## Providers
 
-Coven Code supports two providers: **Anthropic** (Claude) and **Codex**. Set the
-active provider via the `provider` key in settings or the `--provider` CLI flag.
+Set `provider` in settings or pass `--provider` to select Claude, Codex or Google Antigravity.
 
 ### Provider IDs
 
@@ -571,8 +578,9 @@ active provider via the `provider` key in settings or the `--provider` CLI flag.
 |-------------|----------------------------|
 | `anthropic` | API key, or the local Claude CLI with its own login |
 | `codex` | ChatGPT/Codex OAuth |
+| `antigravity` (alias `agy`) | Google login owned by the local `agy` CLI |
 
-Use `coven-code models` and `/model` to inspect the installed model catalog.
+Use `coven-code models <provider> --refresh --json` and `/model` to discover models for the selected account. A row marked `unverified` comes from fallback metadata. An explicit `antigravity/<selector>` selects the Google transport.
 See [authentication](auth.md) for account setup; Codex does not use an OpenAI API key.
 
 ### Per-provider configuration
@@ -616,6 +624,8 @@ and `api_base` override the corresponding environment variables.
 | `ANTHROPIC_API_KEY` | Anthropic API key. Checked after the `config.api_key` setting. |
 | `ANTHROPIC_BASE_URL` | Override the Anthropic API base URL. |
 | `COVEN_CODE_HOME` | Explicit engine-home override. |
+| `COVEN_CODE_AGY_BIN` | Executable for Antigravity discovery and turns. Defaults to `agy` on `PATH`. |
+| `COVEN_CODE_MODELS_URL` / `COVEN_CODE_MODELS_PATH` | Select a catalog mirror or pin public model metadata to a local models.dev-format JSON file. A local pin takes precedence. |
 | `COVEN_HOME` | Relocate the shared Coven home. |
 | `COVEN_CODE_PROVIDER` | Active provider. Equivalent to `--provider`. |
 | `COVEN_CODE_API_BASE` | Override the API base URL for the active provider. Equivalent to `--api-base`. |

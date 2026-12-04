@@ -9,19 +9,19 @@
 // Token refresh: if `expires_at` is in the past we POST to the OpenAI token
 //   endpoint with `grant_type=refresh_token` before making the request.
 //
-// Model list: static — the Codex endpoint does not expose a /models route,
-//   so we use the `CODEX_MODELS` constant from `claurst-core`.
+// Model discovery uses the same ChatGPT account as Responses requests.
 
 use parking_lot::Mutex;
+use std::cell::Cell;
+use std::error::Error;
+use std::io::ErrorKind;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_stream::stream;
 use async_trait::async_trait;
-use claurst_core::codex_oauth::{
-    CODEX_API_ENDPOINT, CODEX_MODELS, CODEX_TOKEN_URL, DEFAULT_CODEX_MODEL,
-};
+use claurst_core::codex_oauth::{CODEX_API_ENDPOINT, CODEX_TOKEN_URL, DEFAULT_CODEX_MODEL};
 use claurst_core::goal::{GoalTurn, GoalTurnPermission};
 use claurst_core::oauth_config::{get_codex_tokens, save_codex_tokens, CodexTokens};
 use claurst_core::provider_id::{ModelId, ProviderId};
@@ -38,6 +38,7 @@ use crate::provider_types::{
     StreamEvent, SystemPromptStyle,
 };
 
+use crate::providers::http_util::error_with_causes;
 use crate::providers::responses_input::to_responses_input;
 
 /// Extract a `Retry-After` delay (in seconds) from response headers, if the
@@ -53,6 +54,27 @@ fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<u64>
 // CodexProvider
 // ---------------------------------------------------------------------------
 
+// A connect error on a redirected hop cannot establish that the original POST
+// was never received. Scope this observation to the individual send future.
+tokio::task_local! {
+    static FOLLOWED_REDIRECT: Cell<bool>;
+}
+
+fn transient_connect_failure(error: &reqwest::Error) -> bool {
+    error.is_connect()
+        && std::iter::successors(error.source(), |&cause| cause.source())
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|io| {
+                matches!(
+                    io.kind(),
+                    ErrorKind::ConnectionRefused
+                        | ErrorKind::TimedOut
+                        | ErrorKind::NetworkUnreachable
+                        | ErrorKind::HostUnreachable
+                )
+            })
+}
+
 struct RefreshedToken {
     access_token: String,
     refresh_token: Option<String>,
@@ -64,6 +86,7 @@ pub struct CodexProvider {
     http_client: reqwest::Client,
     /// Mutable token cache: updated in-place when a refresh succeeds.
     tokens: Arc<Mutex<CodexTokens>>,
+    profile_id: Option<String>,
     goal_authority: Option<(GoalTurn, GoalTurnPermission)>,
     #[cfg(test)]
     test_endpoints: Option<(String, String)>,
@@ -71,12 +94,24 @@ pub struct CodexProvider {
 
 impl CodexProvider {
     pub fn new(tokens: CodexTokens) -> Result<Self, ProviderError> {
+        Self::with_client_builder(tokens, reqwest::Client::builder())
+    }
+
+    fn with_client_builder(
+        tokens: CodexTokens,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self, ProviderError> {
         let id = ProviderId::new(ProviderId::CODEX);
-        let http_client = crate::providers::http_util::build_default_http_client(&id)?;
+        let builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let _ = FOLLOWED_REDIRECT.try_with(|seen| seen.set(true));
+            reqwest::redirect::Policy::default().redirect(attempt)
+        }));
+        let http_client = crate::providers::http_util::build_default_http_client(&id, builder)?;
         Ok(Self {
             id,
             http_client,
             tokens: Arc::new(Mutex::new(tokens)),
+            profile_id: None,
             goal_authority: None,
             #[cfg(test)]
             test_endpoints: None,
@@ -88,6 +123,7 @@ impl CodexProvider {
             id: self.id.clone(),
             http_client: self.http_client.clone(),
             tokens: self.tokens.clone(),
+            profile_id: self.profile_id.clone(),
             goal_authority: Some((turn.clone(), permission)),
             #[cfg(test)]
             test_endpoints: self.test_endpoints.clone(),
@@ -117,11 +153,31 @@ impl CodexProvider {
     /// Construct from stored tokens; returns `None` if no tokens are saved or
     /// if the HTTP client could not be built.
     pub fn from_stored() -> Option<Self> {
+        let registry = claurst_core::accounts::AccountRegistry::load();
+        if let Some(id) = registry.active(claurst_core::accounts::PROVIDER_CODEX) {
+            return Self::from_profile(id);
+        }
         let tokens = get_codex_tokens()?;
+        // Reading the legacy token file migrates it to a named profile. Bind
+        // refreshes to that profile even if a different account is selected later.
+        let migrated = claurst_core::accounts::AccountRegistry::load();
+        if let Some(id) = migrated.active(claurst_core::accounts::PROVIDER_CODEX) {
+            return Self::from_profile(id);
+        }
         if tokens.access_token.is_empty() {
             return None;
         }
         Self::new(tokens).ok()
+    }
+
+    pub(crate) fn from_profile(id: &str) -> Option<Self> {
+        let tokens = claurst_core::oauth_config::load_codex_tokens_for_profile(id)?;
+        if tokens.access_token.trim().is_empty() {
+            return None;
+        }
+        let mut provider = Self::new(tokens).ok()?;
+        provider.profile_id = Some(id.to_owned());
+        Some(provider)
     }
 
     // -----------------------------------------------------------------------
@@ -278,7 +334,11 @@ impl CodexProvider {
         }
         updated.expires_at = new_expires_at;
 
-        if let Err(e) = save_codex_tokens(&updated) {
+        let persisted = match &self.profile_id {
+            Some(id) => claurst_core::oauth_config::save_codex_tokens_for_profile(&updated, id),
+            None => save_codex_tokens(&updated),
+        };
+        if let Err(e) = persisted {
             warn!("Failed to persist refreshed Codex tokens: {}", e);
         }
 
@@ -383,16 +443,21 @@ impl CodexProvider {
     // HTTP call
     // -----------------------------------------------------------------------
 
-    async fn send_responses_request(
+    async fn send_model_request(
         &self,
         request: &ProviderRequest,
-    ) -> Result<ProviderResponse, ProviderError> {
+        streaming: bool,
+    ) -> Result<reqwest::Response, ProviderError> {
         self.validate_goal_request()?;
         let token = self.access_token().await?;
         let account_id = self.account_id();
-
-        let body = Self::build_responses_body(request);
-
+        let mut body = Self::build_responses_body(request);
+        let accept = if streaming {
+            body["stream"] = json!(true);
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
         #[cfg(not(test))]
         let endpoint = CODEX_API_ENDPOINT;
         #[cfg(test)]
@@ -400,33 +465,66 @@ impl CodexProvider {
             .test_endpoints
             .as_ref()
             .map_or(CODEX_API_ENDPOINT, |urls| urls.1.as_str());
-        let builder = self
-            .http_client
-            .post(endpoint)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json");
-        let builder = self.codex_headers(builder, &token, account_id.as_deref());
 
-        let builder = builder.json(&body);
-        // OAuth preparation may await refresh HTTP/body reads. Recheck at the
-        // actual model-send boundary after that preparation has completed.
-        self.validate_goal_request()?;
-        if let Some((turn, _)) = &self.goal_authority {
-            turn.mark_request_attempted();
+        let policy = crate::RetryConfig::default();
+        let mut retries = 0;
+        loop {
+            let builder = self.http_client.post(endpoint).header("Accept", accept);
+            let builder = self
+                .codex_headers(builder, &token, account_id.as_deref())
+                .json(&body);
+            // Both OAuth preparation and retry backoff can outlive this turn's authority.
+            self.validate_goal_request()?;
+            if let Some((turn, _)) = &self.goal_authority {
+                turn.mark_request_attempted();
+            }
+            crate::model_dispatch::mark_attempted();
+            let (result, redirected) = FOLLOWED_REDIRECT
+                .scope(Cell::new(false), async {
+                    (builder.send().await, FOLLOWED_REDIRECT.with(Cell::get))
+                })
+                .await;
+            let error = match result {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+            if redirected || retries == policy.max_retries || !transient_connect_failure(&error) {
+                return Err(ProviderError::Other {
+                    provider: self.id.clone(),
+                    message: format!(
+                        "HTTP request failed: {}",
+                        error_with_causes(&error.without_url())
+                    ),
+                    status: None,
+                    body: None,
+                });
+            }
+            let delay = policy.delay_for_attempt(retries);
+            retries += 1;
+            debug!(
+                retries,
+                ?delay,
+                "Retrying Codex connection before model delivery"
+            );
+            #[cfg(test)]
+            let _ = connect_retry_tests::BACKOFF_STARTED.try_with(|started| started.notify_one());
+            tokio::time::sleep(delay).await;
         }
-        crate::model_dispatch::mark_attempted();
-        let resp = builder.send().await.map_err(|e| ProviderError::Other {
-            provider: self.id.clone(),
-            message: format!("HTTP request failed: {}", e),
-            status: None,
-            body: None,
-        })?;
+    }
 
+    async fn send_responses_request(
+        &self,
+        request: &ProviderRequest,
+    ) -> Result<ProviderResponse, ProviderError> {
+        let resp = self.send_model_request(request, false).await?;
         let status = resp.status().as_u16();
         let retry_after = retry_after_from_headers(resp.headers());
         let text = resp.text().await.map_err(|e| ProviderError::Other {
             provider: self.id.clone(),
-            message: format!("Failed to read response body: {}", e),
+            message: format!(
+                "Failed to read response body: {}",
+                error_with_causes(&e.without_url())
+            ),
             status: Some(status),
             body: None,
         })?;
@@ -454,48 +552,16 @@ impl CodexProvider {
         &self,
         request: &ProviderRequest,
     ) -> Result<reqwest::Response, ProviderError> {
-        self.validate_goal_request()?;
-        let token = self.access_token().await?;
-        let account_id = self.account_id();
-
-        let mut body = Self::build_responses_body(request);
-        body["stream"] = json!(true);
-
-        #[cfg(not(test))]
-        let endpoint = CODEX_API_ENDPOINT;
-        #[cfg(test)]
-        let endpoint = self
-            .test_endpoints
-            .as_ref()
-            .map_or(CODEX_API_ENDPOINT, |urls| urls.1.as_str());
-        let builder = self
-            .http_client
-            .post(endpoint)
-            .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream");
-        let builder = self.codex_headers(builder, &token, account_id.as_deref());
-
-        let builder = builder.json(&body);
-        // OAuth preparation may await refresh HTTP/body reads. Recheck at the
-        // actual model-send boundary after that preparation has completed.
-        self.validate_goal_request()?;
-        if let Some((turn, _)) = &self.goal_authority {
-            turn.mark_request_attempted();
-        }
-        crate::model_dispatch::mark_attempted();
-        let resp = builder.send().await.map_err(|e| ProviderError::Other {
-            provider: self.id.clone(),
-            message: format!("HTTP request failed: {}", e),
-            status: None,
-            body: None,
-        })?;
-
+        let resp = self.send_model_request(request, true).await?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&(status as usize)) {
             let retry_after = retry_after_from_headers(resp.headers());
             let text = resp.text().await.map_err(|e| ProviderError::Other {
                 provider: self.id.clone(),
-                message: format!("Failed to read response body: {}", e),
+                message: format!(
+                    "Failed to read response body: {}",
+                    error_with_causes(&e.without_url())
+                ),
                 status: Some(status),
                 body: None,
             })?;
@@ -663,7 +729,7 @@ impl CodexProvider {
                     Err(e) => {
                         yield Err(ProviderError::StreamError {
                             provider: provider_id.clone(),
-                            message: format!("Stream read error: {}", e),
+                            message: format!("Stream read error: {}", error_with_causes(&e.without_url())),
                             partial_response: None,
                         });
                         return;
@@ -1012,35 +1078,64 @@ impl LlmProvider for CodexProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        let models = CODEX_MODELS
-            .iter()
-            .map(|(id, name)| ModelInfo {
-                id: ModelId::new(*id),
+        #[derive(serde::Deserialize)]
+        struct Catalog {
+            models: Vec<CatalogModel>,
+        }
+        #[derive(serde::Deserialize)]
+        struct CatalogModel {
+            slug: String,
+            display_name: String,
+            visibility: String,
+            #[serde(default)]
+            priority: i32,
+            context_window: Option<u32>,
+            max_context_window: Option<u32>,
+            max_output_tokens: Option<u32>,
+        }
+        const MODELS_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/models";
+        // The backend gates catalog entries on the Codex client protocol version.
+        // This adapter consumes the catalog schema from openai/codex 0.173.0.
+        const CATALOG_PROTOCOL_VERSION: &str = "0.173.0";
+
+        #[cfg(not(test))]
+        let endpoint = MODELS_ENDPOINT;
+        #[cfg(test)]
+        let endpoint = self
+            .test_endpoints
+            .as_ref()
+            .and_then(|(_, responses)| responses.strip_suffix("/responses"))
+            .map(|base| format!("{base}/models"))
+            .unwrap_or_else(|| MODELS_ENDPOINT.to_owned());
+
+        let token = self.access_token().await?;
+        let req = self
+            .http_client
+            .get(endpoint)
+            .query(&[("client_version", CATALOG_PROTOCOL_VERSION)]);
+        let req = self.codex_headers(req, &token, self.account_id().as_deref());
+        let mut catalog: Catalog = crate::providers::http_util::read_model_catalog(req)
+            .await
+            .map_err(|error| ProviderError::Other {
+                provider: self.id.clone(),
+                message: error.to_string(),
+                status: None,
+                body: None,
+            })?;
+        catalog.models.retain(|m| m.visibility == "list");
+        catalog.models.sort_by_key(|m| m.priority);
+        Ok(catalog
+            .models
+            .into_iter()
+            .map(|m| ModelInfo {
+                id: ModelId::new(m.slug),
                 provider_id: self.id.clone(),
-                name: name.to_string(),
-                context_window: match *id {
-                    // Codex backend window for the GPT-5.6 family, per the
-                    // upstream models.json catalog (openai/codex models-manager).
-                    "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => 372_000,
-                    "gpt-5.5" | "gpt-5.4" => 1_050_000,
-                    "gpt-5.4-mini" | "gpt-5.3-codex" | "gpt-5.2-codex" | "gpt-5.1-codex"
-                    | "gpt-5.1-codex-mini" | "gpt-5.1-codex-max" | "gpt-5.2" | "gpt-5-codex"
-                    | "gpt-5-mini" => 400_000,
-                    "gpt-5.3-codex-spark" => 128_000,
-                    "gpt-4.1" => 128_000,
-                    "o4-mini" => 200_000,
-                    _ => 128_000,
-                },
-                max_output_tokens: match *id {
-                    "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => 128_000,
-                    "gpt-5.5" | "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.3-codex" | "gpt-5.2-codex"
-                    | "gpt-5.1-codex" | "gpt-5.1-codex-mini" | "gpt-5.1-codex-max" | "gpt-5.2"
-                    | "gpt-5-codex" | "gpt-5-mini" => 128_000,
-                    _ => 32_768,
-                },
+                name: m.display_name,
+                provider_status: None,
+                context_window: m.context_window.or(m.max_context_window).unwrap_or(0),
+                max_output_tokens: m.max_output_tokens.unwrap_or(0),
             })
-            .collect();
-        Ok(models)
+            .collect())
     }
 
     async fn health_check(&self) -> Result<ProviderStatus, ProviderError> {
@@ -1072,6 +1167,119 @@ impl LlmProvider for CodexProvider {
             caching: false,
             structured_output: false,
             system_prompt_style: SystemPromptStyle::SystemMessage,
+        }
+    }
+}
+
+#[cfg(test)]
+mod model_catalog_tests {
+    use super::*;
+    use crate::providers::http_util::catalog_fixture;
+
+    #[test]
+    fn legacy_catalog_refresh_is_bound_to_the_migrated_account() {
+        const NAME: &str = "providers::codex::model_catalog_tests::legacy_catalog_refresh_is_bound_to_the_migrated_account";
+        const CHILD: &str = "COVEN_CODE_MODEL_CATALOG_MIGRATION_TEST";
+        if std::env::var(CHILD).as_deref() != Ok(NAME) {
+            let directory = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, NAME)
+                .env("COVEN_CODE_HOME", directory.path())
+                .env("HOME", directory.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let home = claurst_core::config::config_home();
+        let legacy = home.join("codex_tokens.json");
+        std::fs::write(&legacy, r#"{"access_token":"fixture-one","refresh_token":"refresh-one","account_id":"first","expires_at":1}"#).unwrap();
+        let mut provider = CodexProvider::from_stored().unwrap();
+        assert!(!legacy.exists());
+        assert_eq!(provider.profile_id.as_deref(), Some("first"));
+        let second = CodexTokens {
+            access_token: "fixture-two".into(),
+            account_id: Some("second".into()),
+            ..Default::default()
+        };
+        claurst_core::oauth_config::save_codex_tokens_and_register(&second, None).unwrap();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (base, requests) = catalog_fixture(vec![
+                    (200, r#"{"access_token":"renewed-one","expires_in":3600}"#),
+                    (200, r#"{"models":[]}"#),
+                ])
+                .await;
+                provider.test_endpoints =
+                    Some((format!("{base}/refresh"), format!("{base}/responses")));
+                assert!(provider.list_models().await.unwrap().is_empty());
+                let requests = requests.await.unwrap();
+                assert!(requests[0].starts_with("POST /refresh "));
+                let headers = requests[1].to_lowercase();
+                assert!(headers.contains("chatgpt-account-id: first\r\n"));
+                assert!(headers.contains("authorization: bearer renewed-one\r\n"));
+            });
+        let first = claurst_core::oauth_config::load_codex_tokens_for_profile("first").unwrap();
+        assert_eq!(first.access_token, "renewed-one");
+        assert_eq!(get_codex_tokens().unwrap().access_token, "fixture-two");
+    }
+
+    #[tokio::test]
+    async fn selects_only_visible_models_for_the_account_sending_requests() {
+        let catalog = r#"{"models":[{"slug":"hidden-old","display_name":"Hidden","visibility":"hide"},{"slug":"later","display_name":"Later","visibility":"list","priority":2,"max_context_window":250000},{"slug":"new-subscription-only","display_name":"New","priority":1,"visibility":"list","supported_in_api":false,"context_window":150000}]}"#;
+        let (base, requests) = catalog_fixture(vec![
+            (200, catalog),
+            (200, r#"{"models":[]}"#),
+            (403, "private-provider-body"),
+        ])
+        .await;
+        for (i, token, account) in [
+            (0, "token-one", "acct-one"),
+            (1, "token-two", "acct-two"),
+            (2, "token-three", "acct-three"),
+        ] {
+            let mut provider = CodexProvider::new(CodexTokens {
+                access_token: token.into(),
+                account_id: Some(account.into()),
+                ..Default::default()
+            })
+            .unwrap();
+            provider.test_endpoints =
+                Some((format!("{base}/refresh"), format!("{base}/responses")));
+            let result = provider.list_models().await;
+            match i {
+                0 => {
+                    let models = result.unwrap();
+                    assert_eq!(
+                        models.iter().map(|m| &*m.id).collect::<Vec<_>>(),
+                        ["new-subscription-only", "later"]
+                    );
+                    assert_eq!(models[0].context_window, 150000);
+                    assert_eq!(models[1].context_window, 250000);
+                    assert_eq!(models[0].max_output_tokens, 0);
+                }
+                1 => assert!(result.unwrap().is_empty()),
+                _ => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("403"));
+                    assert!(!error.contains("private-provider-body"));
+                }
+            }
+        }
+        for (request, account) in requests.await.unwrap().iter().zip(["one", "two", "three"]) {
+            assert!(request.starts_with("GET /models?client_version=0.173.0 "));
+            let headers = request.to_lowercase();
+            assert!(headers.contains(&format!("chatgpt-account-id: acct-{account}\r\n")));
+            assert!(headers.contains(&format!("authorization: bearer token-{account}\r\n")));
         }
     }
 }
@@ -1377,3 +1585,6 @@ mod goal_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod connect_retry_tests;

@@ -26,91 +26,6 @@ use crate::StreamAccumulator;
 
 use super::message_normalization::normalize_anthropic_messages;
 
-/// The static Claude model catalog, shared by the HTTP provider and the
-/// claude-CLI provider (the Anthropic API exposes no /models route here).
-pub(crate) fn claude_model_catalog() -> Vec<ModelInfo> {
-    let anthropic_id = ProviderId::new(ProviderId::ANTHROPIC);
-    vec![
-        ModelInfo {
-            id: ModelId::new("claude-fable-5-1"),
-            provider_id: anthropic_id.clone(),
-            name: "Claude Fable 5.1".to_string(),
-            context_window: 1_000_000,
-            max_output_tokens: 128_000,
-        },
-        ModelInfo {
-            id: ModelId::new("claude-fable-5"),
-            provider_id: anthropic_id.clone(),
-            name: "Claude Fable 5".to_string(),
-            context_window: 1_000_000,
-            max_output_tokens: 128_000,
-        },
-        ModelInfo {
-            id: ModelId::new("claude-opus-5-5"),
-            provider_id: anthropic_id.clone(),
-            name: "Claude Opus 5.5".to_string(),
-            context_window: 1_000_000,
-            max_output_tokens: 128_000,
-        },
-        ModelInfo {
-            id: ModelId::new("claude-opus-5"),
-            provider_id: anthropic_id.clone(),
-            name: "Claude Opus 5".to_string(),
-            context_window: 1_000_000,
-            max_output_tokens: 128_000,
-        },
-        ModelInfo {
-            id: ModelId::new("claude-opus-4-8"),
-            provider_id: anthropic_id.clone(),
-            name: "Claude Opus 4.8".to_string(),
-            context_window: 1_000_000,
-            max_output_tokens: 128_000,
-        },
-        ModelInfo {
-            id: ModelId::new("claude-opus-4-7"),
-            provider_id: anthropic_id.clone(),
-            name: "Claude Opus 4.7".to_string(),
-            context_window: 1_000_000,
-            max_output_tokens: 128_000,
-        },
-        ModelInfo {
-            id: ModelId::new("claude-opus-4-6"),
-            provider_id: anthropic_id.clone(),
-            name: "Claude Opus 4.6".to_string(),
-            context_window: 1_000_000,
-            max_output_tokens: 128_000,
-        },
-        ModelInfo {
-            id: ModelId::new("claude-sonnet-5-5"),
-            provider_id: anthropic_id.clone(),
-            name: "Claude Sonnet 5.5".to_string(),
-            context_window: 1_000_000,
-            max_output_tokens: 128_000,
-        },
-        ModelInfo {
-            id: ModelId::new("claude-sonnet-5"),
-            provider_id: anthropic_id.clone(),
-            name: "Claude Sonnet 5".to_string(),
-            context_window: 1_000_000,
-            max_output_tokens: 128_000,
-        },
-        ModelInfo {
-            id: ModelId::new("claude-sonnet-4-6"),
-            provider_id: anthropic_id.clone(),
-            name: "Claude Sonnet 4.6".to_string(),
-            context_window: 1_000_000,
-            max_output_tokens: 128_000,
-        },
-        ModelInfo {
-            id: ModelId::new("claude-haiku-4-5-20251001"),
-            provider_id: anthropic_id,
-            name: "Claude Haiku 4.5".to_string(),
-            context_window: 200_000,
-            max_output_tokens: 64_000,
-        },
-    ]
-}
-
 // ---------------------------------------------------------------------------
 // AnthropicProvider
 // ---------------------------------------------------------------------------
@@ -389,7 +304,31 @@ impl LlmProvider for AnthropicProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        Ok(claude_model_catalog())
+        let models = self
+            .client
+            .fetch_available_models()
+            .await
+            .map_err(|error| ProviderError::Other {
+                provider: self.id.clone(),
+                message: error.to_string(),
+                status: None,
+                body: None,
+            })?;
+        Ok(models
+            .into_iter()
+            .map(|model| ModelInfo {
+                name: model.display_name.unwrap_or_else(|| model.id.clone()),
+                id: ModelId::new(model.id),
+                provider_id: self.id.clone(),
+                provider_status: match model.lifecycle.as_deref() {
+                    Some("active") => Some(crate::ModelStatus::Active),
+                    Some("deprecated") => Some(crate::ModelStatus::Deprecated),
+                    _ => None,
+                },
+                context_window: model.max_input_tokens.unwrap_or(0),
+                max_output_tokens: model.max_tokens.unwrap_or(0),
+            })
+            .collect())
     }
 
     async fn health_check(&self) -> Result<ProviderStatus, ProviderError> {
@@ -465,26 +404,82 @@ mod tests {
         }
     }
 
-    #[test]
-    fn current_claude_catalog_has_correct_token_limits() {
-        let catalog = claude_model_catalog();
-        for (id, context, output) in [
-            ("claude-fable-5-1", 1_000_000, 128_000),
-            ("claude-opus-5-5", 1_000_000, 128_000),
-            ("claude-opus-5", 1_000_000, 128_000),
-            ("claude-opus-4-7", 1_000_000, 128_000),
-            ("claude-opus-4-6", 1_000_000, 128_000),
-            ("claude-sonnet-5-5", 1_000_000, 128_000),
-            ("claude-sonnet-5", 1_000_000, 128_000),
-            ("claude-sonnet-4-6", 1_000_000, 128_000),
-            ("claude-haiku-4-5-20251001", 200_000, 64_000),
-        ] {
-            let entry = catalog
-                .iter()
-                .find(|entry| &*entry.id == id)
-                .unwrap_or_else(|| panic!("missing {id}"));
-            assert_eq!(entry.context_window, context, "{id}");
-            assert_eq!(entry.max_output_tokens, output, "{id}");
+    #[tokio::test]
+    async fn model_catalog_pages_with_the_selected_key_and_ignores_retired_ids() {
+        let first = r#"{"data":[{"id":"future-model","lifecycle":"active","display_name":"Future","created_at":"2026-10-18T12:20:00Z","max_input_tokens":150000,"max_tokens":16384}],"has_more":true,"last_id":"future-model"}"#;
+        let second = r#"{"data":[{"id":"retired-model","lifecycle":"retired"},{"id":"available-model","lifecycle":"deprecated","created_at":42}],"has_more":false}"#;
+        let (base, requests) =
+            super::super::http_util::catalog_fixture(vec![(200, first), (200, second)]).await;
+        let provider = AnthropicProvider::from_config(ClientConfig {
+            api_base: base,
+            api_key: "selected-test-key".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let models = provider.list_models().await.unwrap();
+        assert_eq!(
+            models.iter().map(|m| &*m.id).collect::<Vec<_>>(),
+            ["future-model", "available-model"]
+        );
+        assert_eq!(
+            (
+                &*models[0].name,
+                models[0].context_window,
+                models[0].max_output_tokens
+            ),
+            ("Future", 150000, 16384)
+        );
+        assert_eq!(models[0].provider_status, Some(crate::ModelStatus::Active));
+        assert_eq!(
+            models[1].provider_status,
+            Some(crate::ModelStatus::Deprecated)
+        );
+        assert_eq!(models[1].context_window, 0);
+        let rows = crate::ModelRegistry::new().inventory(
+            ProviderId::ANTHROPIC,
+            Some(models),
+            &claurst_core::config::Config::default(),
+        );
+        let include_experimental = std::env::var("COVEN_CODE_ENABLE_EXPERIMENTAL_MODELS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        assert_eq!(
+            rows.iter()
+                .any(|row| row.model.info.id == "available-model"),
+            include_experimental
+        );
+        let requests = requests.await.unwrap();
+        assert!(requests[0].starts_with("GET /v1/models?limit=1000 "));
+        assert!(requests[1].starts_with("GET /v1/models?limit=1000&after_id=future-model "));
+        for request in requests {
+            assert!(request
+                .to_lowercase()
+                .contains("x-api-key: selected-test-key\r\n"));
+        }
+    }
+
+    #[tokio::test]
+    async fn model_catalog_discards_partial_results_when_a_cursor_repeats() {
+        let page = r#"{"data":[{"id":"only-on-first-page"}],"has_more":true,"last_id":"stuck"}"#;
+        let (base, requests) =
+            super::super::http_util::catalog_fixture(vec![(200, page), (200, page)]).await;
+        let provider = AnthropicProvider::from_config(ClientConfig {
+            api_base: base,
+            api_key: "fixture".into(),
+            use_bearer_auth: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(provider
+            .list_models()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("repeated a cursor"));
+        for request in requests.await.unwrap() {
+            assert!(request
+                .to_lowercase()
+                .contains("authorization: bearer fixture\r\n"));
+            assert!(!request.to_lowercase().contains("x-api-key:"));
         }
     }
 

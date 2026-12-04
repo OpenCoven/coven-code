@@ -1,6 +1,6 @@
 # LLM Providers
 
-Coven Code supports two providers through a common `LlmProvider` interface: **Anthropic** (Claude) and **Codex** (OpenAI's Codex, accessed through a ChatGPT/Codex OAuth login).
+Coven Code supports Claude, ChatGPT-authenticated Codex and Google Antigravity through the local `agy` CLI. Both the model picker and the `models` command use the active account for the selected transport.
 
 ---
 
@@ -35,6 +35,8 @@ Claude has two transports. With an Anthropic API key, the engine sends requests
 to the Anthropic Messages API. Without an API key, turns run through the local
 `claude` binary. That CLI owns its authentication; Coven Code does not import or
 replay Claude CLI OAuth tokens.
+
+Use `/account login anthropic --label work` to sign into a separate Claude CLI profile. Select its ID from `/account list --viable` for a familiar.
 
 Each keyless Claude child starts in the working directory of its conversation. For ACP, that is the directory passed to `session/new`. Follow-up turns in the same conversation reuse its Claude CLI session through `--resume`. Two ACP sessions keep separate histories even when they share a directory. A subagent also has its own continuation, so the parent resumes its own session when the subagent returns.
 
@@ -110,7 +112,7 @@ coven-code models codex
 coven-code models codex --json
 ```
 
-Model catalog entries do not guarantee availability for a particular subscription.
+A successful account lookup lists the selectors advertised by the ChatGPT Codex service for the active profile. When discovery is unavailable, the catalog marks fallback selectors as `unverified`.
 
 **Configuration:**
 
@@ -123,6 +125,19 @@ Model catalog entries do not guarantee availability for a particular subscriptio
 Codex credentials are managed entirely through the OAuth login; you do not place a key in `settings.json`.
 
 ---
+
+### Google Antigravity
+
+Install Google's CLI, complete sign-in inside `agy`, then run `agy models` in the same environment as Coven Code. The first column is the selector. Set `COVEN_CODE_AGY_BIN` to the executable path if the CLI is outside your `PATH`. [Google CLI installation](https://antigravity.google/docs/install?tab=cli) · [Google model selection](https://antigravity.google/docs/models?app=antigravity)
+
+```sh
+coven-code models antigravity --json
+coven-code --provider antigravity --model "<listed-selector>" --print "Reply OK"
+```
+
+The provider ID is `antigravity`, with `agy` accepted as an alias. Coven passes the selected ID to the Google CLI as a single argument. An explicit Antigravity selection stays on Google even when Claude or Codex offers the same ID. Sign-in, account selection and Google credentials remain with the CLI. [Google headless CLI](https://antigravity.google/docs/cli/headless/)
+
+Antigravity turns accept text and stream the reply into Coven. The child starts in an empty directory and receives the conversation directory as text. Coven requests strict tool permissions and blocks native file, command, network and MCP tools. Hosted review and scoped workspace runs refuse this child transport. Use the CLI's ordinary Google sign-in profile. Coven checks the profile for executable global hooks, MCP servers, plugins and sidecars before starting discovery or a turn. It reports an error for unsupported custom profile paths or Application Default Credentials.
 
 ## Per-Provider Configuration in settings.json
 
@@ -174,14 +189,23 @@ The above example allows only `claude-opus-4-6` and `claude-sonnet-4-6` (whiteli
 
 ## Model Registry
 
-Coven Code ships a bundled snapshot of Claude models (`crates/api/assets/models-snapshot.json`). When no model is explicitly set, Coven Code scores available models by priority patterns — flagship family first (`claude-opus-4` > `claude-sonnet-4` > …), then a `latest` suffix, then newest release date — and picks the top match for the active provider. Well-known `claude-*` model prefixes are always routed to Anthropic; `gpt-*` prefixes route to Codex.
+Run `coven-code models <provider> --refresh --json` to refresh public metadata and query the active account. Reopen `/model` in Classic or Next to refresh that picker. The same binary can list and select a model introduced after installation. Each JSON key is `provider/model`. Choosing a model in the picker or entering `/model <provider>/<selector>` saves that selection for the next session. Project-local model preferences use the provider selected in trusted settings.
 
-On startup the registry refreshes itself from [models.dev](https://models.dev) in the background (cached to disk; the bundled snapshot is the offline fallback). Relevant environment variables:
+| Transport | Source of account-visible selectors |
+|---|---|
+| Claude API | The authenticated, paginated Anthropic model list |
+| Claude CLI | The signed-in CLI profile's supported model selectors |
+| Codex | The active ChatGPT account's Codex model list |
+| Antigravity | The signed-in Google CLI's `agy models` output |
+
+A successful listing has `availability: "account"` and supersedes public entries for that transport, including when the list is empty. An unsuccessful lookup or traffic opt-out yields `availability: "unverified"` for entries with public metadata or curated fallback IDs. Account listing establishes that a selector was advertised. Only a successful turn verifies execution. [Anthropic Models API](https://platform.claude.com/docs/en/api/models/list)
+
+On startup Coven refreshes stale public metadata in the background. A valid replacement is published atomically. A failed download, incomplete response or invalid catalog leaves the last usable snapshot available after restart. On a fresh offline install, Coven uses its bundled catalog.
 
 | Variable | Effect |
 |---|---|
-| `COVEN_CODE_DISABLE_MODELS_FETCH=1` | Skip the network refresh; use only the bundled snapshot + disk cache. `COVEN_CODE_DISABLE_NONESSENTIAL_TRAFFIC` does the same, and also turns off the startup release check ([configuration.md](configuration.md#environment-variables)) |
-| `COVEN_CODE_MODELS_URL` / `MODELS_DEV_URL` | Override the models.dev catalog URL |
-| `COVEN_CODE_ENABLE_EXPERIMENTAL_MODELS=1` | Include experimental/preview models in the picker |
-
-Inspect the resolved catalog at any time with `coven-code models [<provider>] [--refresh] [--verbose] [--json]`.
+| `COVEN_CODE_MODELS_URL` / `MODELS_DEV_URL` | Read a models.dev-format catalog from a mirror with its own cache. The Coven variable takes precedence. |
+| `COVEN_CODE_MODELS_PATH` | Pin public metadata to a local file. Refresh leaves the pin in place. |
+| `COVEN_CODE_DISABLE_MODELS_FETCH` | Skip public refresh and account discovery. Presence of the variable enables the opt-out. |
+| `COVEN_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | Apply the model opt-out and skip the startup release check. |
+| `COVEN_CODE_ENABLE_EXPERIMENTAL_MODELS=1` | Include catalog entries marked alpha or deprecated in listings. |

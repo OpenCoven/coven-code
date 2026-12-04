@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+dirs = { workspace = true }
+tempfile = { workspace = true }
 claurst-core = { workspace = true }
+chrono = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
 reqwest = { workspace = true }

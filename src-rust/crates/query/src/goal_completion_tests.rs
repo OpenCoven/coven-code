@@ -1038,6 +1038,84 @@ mod goal_completion {
     }
 
     #[tokio::test]
+    async fn accepted_codex_stall_preserves_partial_output_without_replay() {
+        if isolated_case_completed("accepted_codex_stall_preserves_partial_output_without_replay") {
+            return;
+        }
+        for id in ["codex", "openai-codex"] {
+            for partial in [false, true] {
+                let first = if partial {
+                    vec![
+                        StreamEvent::MessageStart {
+                            id: "accepted".into(),
+                            model: "scripted".into(),
+                            usage: UsageInfo {
+                                input_tokens: 3,
+                                ..Default::default()
+                            },
+                        },
+                        StreamEvent::ContentBlockStart {
+                            index: 0,
+                            content_block: ContentBlock::Text {
+                                text: String::new(),
+                            },
+                        },
+                        StreamEvent::TextDelta {
+                            index: 0,
+                            text: "partial reply".into(),
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                };
+                // A second dispatch would return this successful response.
+                let mut provider = ScriptedProvider::partial_then_success(
+                    first,
+                    scripted_round(
+                        "replayed",
+                        vec![ContentBlock::Text {
+                            text: "second send".into(),
+                        }],
+                        ProviderStopReason::EndTurn,
+                    ),
+                );
+                provider.id = ProviderId::new(id);
+                let (outcome, events, messages, tracker) = TEST_STREAM_STALL_TIMEOUT
+                    .scope(
+                        std::time::Duration::from_millis(10),
+                        run_scripted_provider_with_token(
+                            provider,
+                            make_config(None, None),
+                            Config {
+                                provider: Some(id.into()),
+                                ..Default::default()
+                            },
+                            &[],
+                            tokio_util::sync::CancellationToken::new(),
+                        ),
+                    )
+                    .await;
+                assert!(
+                    matches!(&outcome, QueryOutcome::Error(error) if error.to_string().contains("stalled")),
+                    "{outcome:?}"
+                );
+                assert_eq!(tracker.input_tokens(), if partial { 3 } else { 0 });
+                assert_eq!(
+                    messages
+                        .iter()
+                        .filter(|m| m.get_all_text() == "partial reply")
+                        .count(),
+                    usize::from(partial)
+                );
+                assert!(!messages.iter().any(|m| m.get_all_text() == "second send"));
+                assert!(!events
+                    .iter()
+                    .any(|e| matches!(e, QueryEvent::TurnComplete { .. })));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn stalled_retry_revalidates_and_preserves_attempt_uuid() {
         if isolated_case_completed("stalled_retry_revalidates_and_preserves_attempt_uuid") {
             return;

@@ -887,6 +887,15 @@ pub mod config {
         pub options: HashMap<String, serde_json::Value>,
     }
 
+    impl ProviderConfig {
+        pub fn allows_model(&self, id: &str) -> bool {
+            self.enabled
+                && !self.models_blacklist.iter().any(|model| model == id)
+                && (self.models_whitelist.is_empty()
+                    || self.models_whitelist.iter().any(|model| model == id))
+        }
+    }
+
     impl std::fmt::Debug for ProviderConfig {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("ProviderConfig")
@@ -1509,14 +1518,19 @@ pub mod config {
         }
 
         pub fn selected_provider_id(&self) -> &str {
-            self.provider
+            use crate::ProviderId;
+            self.model
                 .as_deref()
+                .and_then(ProviderId::split_model)
+                .map(|(provider, _)| provider)
+                .or_else(|| self.provider.as_deref().map(ProviderId::canonical))
                 .or_else(|| {
                     self.model
-                        .as_deref()
-                        .and_then(|model| model.split_once('/').map(|(provider, _)| provider))
+                        .as_deref()?
+                        .split_once('/')
+                        .map(|(prefix, _)| prefix)
                 })
-                .unwrap_or("anthropic")
+                .unwrap_or(ProviderId::ANTHROPIC)
         }
 
         pub fn runtime_mode(&self) -> crate::hosted_review::RuntimeMode {
@@ -1554,10 +1568,9 @@ pub mod config {
             if let Some(ref m) = self.model {
                 return m;
             }
-            match self.provider.as_deref() {
-                Some("openai") | Some("codex") | Some("openai-codex") => {
-                    crate::codex_oauth::DEFAULT_CODEX_MODEL
-                }
+            match self.selected_provider_id() {
+                crate::ProviderId::ANTIGRAVITY => "default",
+                "openai" | "codex" => crate::codex_oauth::DEFAULT_CODEX_MODEL,
                 _ => crate::constants::DEFAULT_MODEL, // Anthropic default
             }
         }
@@ -1595,6 +1608,15 @@ pub mod config {
                 .filter(|prompt| !prompt.trim().is_empty())
         }
 
+        /// All configured aliases of a runtime must permit listing or selecting the model.
+        pub fn allows_provider_model(&self, provider: &str, model: Option<&str>) -> bool {
+            let provider = crate::ProviderId::canonical(provider);
+            self.provider_configs
+                .iter()
+                .filter(|(id, _)| crate::ProviderId::canonical(id) == provider)
+                .all(|(_, policy)| model.map_or(policy.enabled, |id| policy.allows_model(id)))
+        }
+
         pub fn resolve_provider_api_key(&self, provider_id: &str) -> Option<String> {
             let provider_cfg = self.provider_configs.get(provider_id);
             if provider_cfg.is_some_and(|provider| !provider.enabled) {
@@ -1624,8 +1646,11 @@ pub mod config {
 
         pub fn resolve_anthropic_api_key(&self) -> Option<String> {
             self.api_key
-                .clone()
-                .filter(|key| !key.is_empty())
+                .as_ref()
+                .filter(|key| {
+                    self.selected_provider_id() == crate::ProviderId::ANTHROPIC && !key.is_empty()
+                })
+                .cloned()
                 .or_else(|| {
                     self.provider_configs
                         .get("anthropic")
@@ -1928,6 +1953,45 @@ pub mod config {
         Ok(())
     }
 
+    // A non-default top-level limit overrides its nested counterpart. When
+    // resetting that override to its default, the nested value becomes active.
+    fn set_file_limit(top: &mut usize, nested: &mut usize, default: usize, value: usize) {
+        if *top != default {
+            *top = value;
+            if value != default {
+                return;
+            }
+        }
+        *nested = value;
+    }
+
+    fn patch_changed_fields(
+        document: &mut serde_json::Value,
+        before: &serde_json::Value,
+        after: serde_json::Value,
+    ) {
+        use serde_json::Value;
+        match (before, after) {
+            (Value::Object(old), Value::Object(new)) => {
+                if let Some(object) = document.as_object_mut() {
+                    for key in old.keys().filter(|key| !new.contains_key(*key)) {
+                        object.remove(key);
+                    }
+                }
+                for (key, value) in new {
+                    if old.get(&key) != Some(&value) {
+                        patch_changed_fields(
+                            &mut document[&key],
+                            old.get(&key).unwrap_or(&Value::Null),
+                            value,
+                        );
+                    }
+                }
+            }
+            (_, new) => *document = new,
+        }
+    }
+
     // Existing settings are staged beside the resolved target. Missing targets
     // retain direct creation, including through dangling symlinks.
     fn prepare_settings_save(
@@ -2033,6 +2097,60 @@ pub mod config {
                 staged.persist(target).map_err(|error| error.error)?;
             }
             Ok(())
+        }
+
+        /// Persist only the provider and model explicitly selected in an interactive session.
+        pub fn save_model_selection(config: &Config) -> anyhow::Result<()> {
+            let mut settings = Self::load_sync()?;
+            settings.provider.clone_from(&config.provider);
+            settings.config.provider.clone_from(&config.provider);
+            settings.config.model.clone_from(&config.model);
+            settings.save_sync()
+        }
+
+        pub fn set_file_autocomplete_limit(&mut self, value: usize) {
+            set_file_limit(
+                &mut self.file_autocomplete_limit,
+                &mut self.config.file_autocomplete_limit,
+                default_file_autocomplete_limit(),
+                value,
+            );
+        }
+
+        pub fn set_file_injection_max_size(&mut self, value: usize) {
+            set_file_limit(
+                &mut self.file_injection_max_size,
+                &mut self.config.file_injection_max_size,
+                default_file_injection_max_size(),
+                value,
+            );
+        }
+
+        /// Apply an interactive edit to the latest user file. Patch only fields
+        /// changed by the typed edit, keeping omitted defaults and unknown keys.
+        pub fn save_screen_edit(edit: impl FnOnce(&mut Self)) -> anyhow::Result<Self> {
+            let path = Self::global_settings_path();
+            let content = match std::fs::read_to_string(&path) {
+                Ok(content) => content,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}".into(),
+                Err(error) => return Err(error.into()),
+            };
+            let mut saved: Self = serde_json::from_str(&content)?;
+            let mut document: serde_json::Value = serde_json::from_str(&content)?;
+            let before = serde_json::to_value(&saved)?;
+            edit(&mut saved);
+            let after = serde_json::to_value(&saved)?;
+            if before != after {
+                patch_changed_fields(&mut document, &before, after);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let bytes = serde_json::to_vec_pretty(&document)?;
+                if let Some((staged, target)) = prepare_settings_save(&path, &bytes)? {
+                    staged.persist(target).map_err(|error| error.error)?;
+                }
+            }
+            Ok(saved)
         }
 
         /// Write appearance edits to the user's settings file and change
@@ -2160,7 +2278,22 @@ pub mod config {
                 // so that mode is the user's alone: a repository's file must
                 // neither choose it nor, by leaving it out, reset it.
                 let permission_mode = merged.config.permission_mode.clone();
-                merged = Self::merge(merged, Self::sanitize_project_settings(project_settings));
+                let mut project = Self::sanitize_project_settings(project_settings);
+                if let Some(model) = project.config.model.as_deref() {
+                    let trusted = merged.effective_config();
+                    let provider = trusted.selected_provider_id();
+                    if crate::ProviderId::split_model(model)
+                        .is_some_and(|(requested, _)| requested != provider)
+                    {
+                        // Ignore the cross-provider override, retaining the user's selection.
+                        project.config.model = None;
+                    } else {
+                        // An unqualified repository model (even a known public ID) may
+                        // select a model only on the trusted transport.
+                        project.config.provider = Some(provider.to_owned());
+                    }
+                }
+                merged = Self::merge(merged, project);
                 merged.config.permission_mode = permission_mode;
             }
             merged
@@ -3449,13 +3582,12 @@ pub mod config {
             ));
         }
 
-        /// The permission mode `load_hierarchical` gives for these file
-        /// contents: the user's engine and shared settings, and a repository's.
-        fn loaded_permission_mode(
+        /// Load a user's engine and shared settings together with a repository's.
+        fn loaded_test_config(
             engine: Option<&str>,
             shared: Option<&str>,
             repository: &str,
-        ) -> PermissionMode {
+        ) -> Config {
             let _guard = with_shared_layer(
                 |coven_home| {
                     if let Some(shared) = shared {
@@ -3477,8 +3609,62 @@ pub mod config {
                 .build()
                 .unwrap()
                 .block_on(Settings::load_hierarchical(project.path()))
-                .config
-                .permission_mode
+                .effective_config()
+        }
+
+        #[test]
+        fn project_model_overrides_cannot_select_a_different_runtime() {
+            let codex = r#"{"provider":"openai-codex","config":{"model":"saved"}}"#;
+            let nested = r#"{"provider":"codex","config":{"provider":"agy","model":"saved"}}"#;
+            let qualified = r#"{"config":{"model":"agy/global"}}"#;
+            for (engine, shared, project_model, expected_provider, expected_model) in [
+                (Some(codex), None, "agy/foreign", "codex", Some("saved")),
+                (Some(codex), None, "codex/same", "codex", Some("codex/same")),
+                (
+                    Some(nested),
+                    None,
+                    "openai-codex/foreign",
+                    "antigravity",
+                    Some("saved"),
+                ),
+                (
+                    Some(qualified),
+                    None,
+                    "nested/id",
+                    "antigravity",
+                    Some("nested/id"),
+                ),
+                (
+                    None,
+                    Some(r#"{"model":"codex/saved"}"#),
+                    "agy/other",
+                    "codex",
+                    Some("codex/saved"),
+                ),
+                (None, None, "antigravity/foreign", "anthropic", None),
+                (None, None, "gpt-5.6-sol", "anthropic", Some("gpt-5.6-sol")),
+                (
+                    None,
+                    None,
+                    "anthropic/accepted",
+                    "anthropic",
+                    Some("anthropic/accepted"),
+                ),
+            ] {
+                let project =
+                    serde_json::json!({"provider": "agy", "config": {"model": project_model}});
+                let config = loaded_test_config(engine, shared, &project.to_string());
+                assert_eq!(
+                    config.selected_provider_id(),
+                    expected_provider,
+                    "{project_model}"
+                );
+                assert_eq!(config.model.as_deref(), expected_model, "{project_model}");
+                if expected_model == Some(project_model) {
+                    // A public catalog may also know this ID under a different runtime.
+                    assert_eq!(config.provider.as_deref(), Some(expected_provider));
+                }
+            }
         }
 
         #[test]
@@ -3526,7 +3712,7 @@ pub mod config {
                 ),
             ] {
                 assert_eq!(
-                    loaded_permission_mode(engine, shared, repository),
+                    loaded_test_config(engine, shared, repository).permission_mode,
                     expected,
                     "engine {engine:?}, shared {shared:?}, repository {repository}"
                 );
@@ -3546,7 +3732,7 @@ pub mod config {
                 (None, Some(r#"{"permission_mode":"bypass-permissions"}"#)),
             ] {
                 assert_eq!(
-                    loaded_permission_mode(engine, shared, "{}"),
+                    loaded_test_config(engine, shared, "{}").permission_mode,
                     PermissionMode::Default,
                     "engine {engine:?}, shared {shared:?}"
                 );
@@ -6173,6 +6359,10 @@ pub mod oauth {
         /// into the returned error — provider responses can reflect parts of the
         /// request, and we never want a refresh/access token landing in logs.
         pub async fn refresh(&self) -> anyhow::Result<Self> {
+            self.refresh_for_profile(None).await
+        }
+
+        pub async fn refresh_for_profile(&self, profile: Option<&str>) -> anyhow::Result<Self> {
             use anyhow::{bail, Context};
 
             let refresh_token = self
@@ -6245,7 +6435,10 @@ pub mod oauth {
                 updated.scopes = scope.split_whitespace().map(String::from).collect();
             }
 
-            updated.save().await?;
+            match profile {
+                Some(id) => updated.save_for_profile(id).await?,
+                None => updated.save().await?,
+            }
             Ok(updated)
         }
 
@@ -6315,6 +6508,7 @@ pub mod oauth {
             self.save_for_profile(&id).await?;
 
             let profile = AccountProfile {
+                claude_cli: false,
                 id: id.clone(),
                 label: label.map(slugify_profile_id),
                 email: self.email.clone(),

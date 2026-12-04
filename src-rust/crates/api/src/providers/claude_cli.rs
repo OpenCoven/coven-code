@@ -60,8 +60,9 @@ use crate::provider_types::{
     StreamEvent, SystemPromptStyle,
 };
 
-mod stderr;
-use stderr::StderrDrain;
+use super::stderr::StderrDrain;
+
+mod model_catalog;
 
 #[cfg(all(test, unix))]
 mod background_work_tests;
@@ -69,8 +70,7 @@ mod background_work_tests;
 #[cfg(all(test, unix))]
 mod integration_tests;
 
-/// Env var overriding the `claude` binary location.
-pub const CLAUDE_BIN_ENV: &str = "COVEN_CODE_CLAUDE_BIN";
+pub use claurst_core::accounts::claude_cli::{resolve_claude_binary, CLAUDE_BIN_ENV};
 
 const INSTALL_HINT: &str = "claude CLI not found — install with `npm install -g @anthropic-ai/claude-code`, sign in by running `claude`, and ensure it is on PATH (or set COVEN_CODE_CLAUDE_BIN)";
 
@@ -128,31 +128,6 @@ const HEARTBEAT_PERIOD: std::time::Duration = std::time::Duration::from_secs(15)
 /// to exit, or to start the turn that reports on it, after a `result`. A CLI
 /// that does neither is done, and the stream ends without it.
 const EXIT_GRACE_BEATS: u32 = 2;
-
-/// Locate the `claude` binary: explicit env override first, then PATH.
-pub fn resolve_claude_binary() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var(CLAUDE_BIN_ENV) {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    let path = std::env::var_os("PATH")?;
-    let names: &[&str] = if cfg!(windows) {
-        &["claude.cmd", "claude.exe", "claude"]
-    } else {
-        &["claude"]
-    };
-    for dir in std::env::split_paths(&path) {
-        for name in names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return std::path::absolute(candidate).ok();
-            }
-        }
-    }
-    None
-}
 
 // ---------------------------------------------------------------------------
 // Prompt assembly
@@ -654,6 +629,7 @@ enum SpawnOutcome {
 }
 
 pub struct ClaudeCliProvider {
+    pub(crate) config_dir: Option<PathBuf>,
     id: ProviderId,
     /// Resolved lazily so construction never fails; a missing binary
     /// surfaces the install hint when a turn is actually attempted.
@@ -684,8 +660,23 @@ impl ClaudeCliProvider {
             binary: resolve_claude_binary(),
             heartbeat: HEARTBEAT_PERIOD,
             quiet_limit: quiet_limit_from(std::env::var(CLAUDE_QUIET_LIMIT_ENV).ok().as_deref()),
+            config_dir: None,
             goal_authority: None,
         }
+    }
+
+    /// Use the active named subscription's CLI-owned configuration, or the
+    /// CLI's default configuration when no named subscription is selected.
+    pub fn for_active_profile() -> Self {
+        let accounts = claurst_core::accounts::AccountRegistry::load();
+        let mut provider = Self::new();
+        if let Some(profile) = accounts
+            .active_profile(ProviderId::ANTHROPIC)
+            .filter(|p| p.claude_cli)
+        {
+            provider.config_dir = Some(claurst_core::accounts::claude_cli::config_dir(&profile.id));
+        }
+        provider
     }
 
     fn binary_or_default(&self) -> PathBuf {
@@ -746,6 +737,9 @@ impl ClaudeCliProvider {
         let mut command = Command::new(executable);
         if let Some(cwd) = &request.working_dir {
             command.current_dir(cwd);
+        }
+        if let Some(directory) = &self.config_dir {
+            claurst_core::accounts::claude_cli::configure(&mut command, directory);
         }
         command
             .args(build_args(&request.model, resume, permission))
@@ -1199,6 +1193,7 @@ impl LlmProvider for ClaudeCliProvider {
                     binary: self.binary.clone(),
                     heartbeat: self.heartbeat,
                     quiet_limit: self.quiet_limit,
+                    config_dir: self.config_dir.clone(),
                     goal_authority: Some((turn.clone(), permission)),
                 }
                 .create_message_stream(request)
@@ -1209,7 +1204,7 @@ impl LlmProvider for ClaudeCliProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        Ok(super::anthropic::claude_model_catalog())
+        self.cli_model_catalog().await
     }
 
     async fn health_check(&self) -> Result<ProviderStatus, ProviderError> {
@@ -1293,6 +1288,7 @@ mod tests {
             ),
             heartbeat: HEARTBEAT_PERIOD,
             quiet_limit: None,
+            config_dir: None,
             goal_authority: None,
         };
         let request = request_with(vec![Message::user("fixture prompt")]);
@@ -1334,6 +1330,7 @@ mod tests {
             binary: Some(binary),
             heartbeat: std::time::Duration::from_millis(100),
             quiet_limit: None,
+            config_dir: None,
             goal_authority: None,
         };
         let request = request_with(vec![Message::user("fixture prompt")]);
@@ -1388,6 +1385,7 @@ mod tests {
             binary: Some(binary),
             heartbeat: std::time::Duration::from_secs(30),
             quiet_limit: None,
+            config_dir: None,
             goal_authority: None,
         };
         let request = request_with(vec![Message::user("fixture prompt")]);
@@ -1427,6 +1425,7 @@ mod tests {
             binary: Some(binary),
             heartbeat: std::time::Duration::from_millis(50),
             quiet_limit,
+            config_dir: None,
             goal_authority: None,
         };
         let request = request_with(vec![Message::user("fixture prompt")]);
@@ -1560,6 +1559,7 @@ mod tests {
                 binary: Some(binary),
                 heartbeat: std::time::Duration::from_millis(50),
                 quiet_limit: Some(std::time::Duration::from_secs(1)),
+                config_dir: None,
                 goal_authority: None,
             };
             let request = request_with(vec![Message::user("fixture prompt")]);

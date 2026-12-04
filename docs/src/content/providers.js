@@ -3,7 +3,7 @@ export const meta = { title: 'Providers' };
 export function render() {
   return `
     <h1>LLM Providers</h1>
-    <p class="lead">Coven Code supports exactly two providers: Anthropic (Claude) and Codex (OpenAI Codex through ChatGPT OAuth).</p>
+    <p class="lead">Coven Code supports Claude, ChatGPT-authenticated Codex and Google Antigravity through the local agy CLI.</p>
 
     <h2>Selecting a Provider</h2>
 
@@ -22,7 +22,7 @@ coven-code --provider codex "explain this function"</code></pre>
 
     <h2>Browse Providers</h2>
 
-    <p>Search the two supported provider identities by name, authentication method, or model family.</p>
+    <p>Search providers by name, authentication method or model family.</p>
 
     <div class="demo" x-data="providerExplorer">
       <div class="demo-header">
@@ -33,7 +33,7 @@ coven-code --provider codex "explain this function"</code></pre>
           <input
             type="text"
             class="explorer-input"
-            placeholder="Search providers — try 'Claude', 'Codex', 'OAuth', 'API_KEY'…"
+            placeholder="Search providers — try 'Claude', 'Codex' or 'agy'…"
             x-model="query"
             aria-label="Search providers"
           />
@@ -81,6 +81,8 @@ coven-code --provider codex "explain this function"</code></pre>
 
     <p>With an Anthropic API key, requests use the Messages API. Without a key, turns run through the local <code>claude</code> CLI, which owns its authentication. Coven Code does not import or replay its OAuth tokens. Set <code>ANTHROPIC_API_KEY</code> or use <code>/account connect</code> for setup.</p>
 
+    <p>Use <code>/account login anthropic --label work</code> for a named Claude CLI profile.</p>
+
     <p>Each keyless Claude child starts in the working directory of its conversation. For ACP, that is the directory passed to <code>session/new</code>. Follow-up turns in the same conversation reuse its Claude CLI session through <code>--resume</code>. Two ACP sessions keep separate histories even when they share a directory. A subagent also has its own continuation, so the parent resumes its own session when the subagent returns.</p>
 
     <p>If a resumed CLI exits before producing output, the engine discards that conversation’s stale ID and starts a fresh CLI session with the current prompt and the text of earlier turns. Later turns use the replacement ID. Other conversations keep their own IDs.</p>
@@ -92,10 +94,13 @@ coven-code --provider codex "explain this function"</code></pre>
     <pre><code data-lang="bash">coven-code codex login
 coven-code --provider codex</code></pre>
 
+    <h2>Google Antigravity</h2>
+    <p>Sign in inside the Google CLI with <code>agy acp --login</code>, then run <code>agy models</code>. Use a selector from the first column. Set <code>COVEN_CODE_AGY_BIN</code> when the executable is outside your PATH.</p>
+    <pre><code data-lang="bash">coven-code models antigravity --json
+coven-code --provider antigravity --model "&lt;listed-selector&gt;" --print "Reply OK"</code></pre>
+
     <h2>Model Catalog</h2>
-    <p>Model defaults and availability depend on the installed catalog and account. Inspect the resolved catalog instead of relying on a static pricing table; an entry does not guarantee subscription entitlement.</p>
-    <pre><code data-lang="bash">coven-code models anthropic
-coven-code models codex --json</code></pre>
+    <p>Run <code>coven-code models &lt;provider&gt; --refresh --json</code> and reopen <code>/model</code> to discover models added after installation. Both Classic and Next use the selected transport's account listing. Entries marked <code>unverified</code> come from fallback metadata. A failed public catalog download preserves the last valid cache.</p>
 
     <h2>Per-Provider Configuration</h2>
 
