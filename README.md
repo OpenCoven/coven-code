@@ -1,5 +1,9 @@
 # Coven Code
 
+<img src="https://raw.githubusercontent.com/OpenCoven/.github/93d44fab673718401cf8374d1a579813c163db1b/profile/assets/readme-kit/runtime.svg" width="100%" alt="" />
+
+[Explore engine releases](https://github.com/OpenCoven/coven-code/releases) · [Start with the Coven CLI](https://github.com/OpenCoven/coven)
+
 [![TUI Tests](https://github.com/OpenCoven/coven-code/actions/workflows/tui-tests.yml/badge.svg)](https://github.com/OpenCoven/coven-code/actions/workflows/tui-tests.yml)
 
 > 🎉 **The unified Coven CLI is here.** The supported way to use this engine is now the single `coven` CLI, which installs, pins, and manages it for you:
