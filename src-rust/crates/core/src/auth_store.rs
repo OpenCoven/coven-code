@@ -152,9 +152,18 @@ mod tests {
             format!("{oauth:?}"),
             format!("{store:?}"),
         ] {
-            assert!(!rendered.contains("canary-api-key"), "{rendered}");
-            assert!(!rendered.contains("canary-access-token"), "{rendered}");
-            assert!(!rendered.contains("canary-refresh-token"), "{rendered}");
+            assert!(
+                !rendered.contains("canary-api-key"),
+                "debug output leaked api key"
+            );
+            assert!(
+                !rendered.contains("canary-access-token"),
+                "debug output leaked oauth access token"
+            );
+            assert!(
+                !rendered.contains("canary-refresh-token"),
+                "debug output leaked oauth refresh token"
+            );
         }
         assert!(format!("{api:?}").contains("ApiKey"));
         assert!(format!("{oauth:?}").contains("42"));
