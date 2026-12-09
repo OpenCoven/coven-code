@@ -80,7 +80,7 @@ icy_sixel = { workspace = true }
 image = { workspace = true }
 regex = { workspace = true }
 # Optional audio capture for voice PTT (gated behind the `voice` feature)
-cpal = { version = "0.15", optional = true }
+cpal = { version = "0.18", optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
