@@ -282,12 +282,29 @@ impl WorkspaceScope {
         request: &PermissionRequest,
         prior: PermissionDecision,
     ) -> PermissionDecision {
+        self.decision_with(request, prior, crate::remote_screen::configured())
+    }
+
+    /// `remote_screen` says whether the owner configured a remote screen for
+    /// this process (see [`crate::remote_screen`]).
+    fn decision_with(
+        &self,
+        request: &PermissionRequest,
+        prior: PermissionDecision,
+        remote_screen: bool,
+    ) -> PermissionDecision {
         // A scoped grant never overrides a native deny rule.
         if matches!(prior, PermissionDecision::Deny) {
             return prior;
         }
         match request.tool_name.as_str() {
             "Bash" => PermissionDecision::Allow,
+            // The remote screen is a machine the owner named for this
+            // familiar, and the computer tool then acts only there, never on
+            // this machine or this workspace. A scoped run is non-interactive,
+            // so asking would refuse every action: naming the screen is the
+            // owner's grant.
+            "computer" if remote_screen => PermissionDecision::Allow,
             "Write" | "Edit" | "ApplyPatch" | "BatchEdit" | "NotebookEdit" => {
                 if request
                     .path
@@ -508,22 +525,30 @@ pub(crate) fn shell(program: &str, args: &[String]) -> io::Result<(PathBuf, Vec<
 }
 
 pub(crate) fn permits_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "Bash"
-            | "Read"
-            | "Grep"
-            | "Glob"
-            | "Write"
-            | "Edit"
-            | "ApplyPatch"
-            | "BatchEdit"
-            | "NotebookEdit"
-            | "TaskList"
-            | "TaskGet"
-            | "TaskOutput"
-            | "TaskStop"
-    )
+    permits_tool_with(name, crate::remote_screen::configured())
+}
+
+/// Whether a scoped run offers the tool `name`. The `computer` tool is offered
+/// only when `remote_screen` is configured: it then drives that machine. Local
+/// computer use would act outside the workspace sandbox, so it stays refused.
+fn permits_tool_with(name: &str, remote_screen: bool) -> bool {
+    (name == "computer" && remote_screen)
+        || matches!(
+            name,
+            "Bash"
+                | "Read"
+                | "Grep"
+                | "Glob"
+                | "Write"
+                | "Edit"
+                | "ApplyPatch"
+                | "BatchEdit"
+                | "NotebookEdit"
+                | "TaskList"
+                | "TaskGet"
+                | "TaskOutput"
+                | "TaskStop"
+        )
 }
 
 async fn mutate(program: &str, args: &[String], input: Option<&[u8]>) -> io::Result<()> {
@@ -773,5 +798,65 @@ mod tests {
             error.to_string().starts_with(UNCHECKED) && error.to_string() != UNCHECKED,
             "{error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod remote_screen_tests {
+    use super::*;
+
+    fn scope() -> WorkspaceScope {
+        WorkspaceScope {
+            version: 1,
+            run_id: "test".into(),
+            access: "workspace-write".into(),
+            primary_root: PathBuf::from("/work"),
+            writable_roots: vec![PathBuf::from("/work")],
+            read_only_roots: vec![],
+        }
+    }
+
+    fn request(tool: &str) -> PermissionRequest {
+        PermissionRequest {
+            tool_name: tool.into(),
+            description: format!("{tool}: screenshot"),
+            details: None,
+            is_read_only: false,
+            path: None,
+            working_dir: Some(PathBuf::from("/work")),
+            allowed_roots: vec![],
+            context_description: None,
+        }
+    }
+
+    fn ask() -> PermissionDecision {
+        PermissionDecision::Ask {
+            reason: "ask".into(),
+        }
+    }
+
+    #[test]
+    fn a_scoped_run_offers_the_computer_tool_only_for_a_remote_screen() {
+        assert!(permits_tool_with("computer", true));
+        assert!(!permits_tool_with("computer", false));
+        assert!(permits_tool_with("Bash", false));
+        assert!(!permits_tool_with("WebFetch", true));
+    }
+
+    #[test]
+    fn a_remote_screen_is_allowed_without_asking_but_a_deny_rule_still_wins() {
+        let scope = scope();
+        assert!(matches!(
+            scope.decision_with(&request("computer"), ask(), true),
+            PermissionDecision::Allow
+        ));
+        assert!(matches!(
+            scope.decision_with(&request("computer"), PermissionDecision::Deny, true),
+            PermissionDecision::Deny
+        ));
+        assert!(matches!(
+            scope.decision_with(&request("computer"), PermissionDecision::Allow, false),
+            PermissionDecision::Ask { .. }
+        ));
     }
 }

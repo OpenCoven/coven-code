@@ -4433,6 +4433,19 @@ async fn execute_tool_blocks_with_hooks(
                                 None
                             }
                         }
+                    } else if name == "computer" && !result.is_error {
+                        // A screenshot reaches the model as an image block
+                        // after its text, not as base64 text.
+                        result
+                            .metadata
+                            .take()
+                            .and_then(|metadata| {
+                                serde_json::from_value::<claurst_tools::computer_use::ToolImage>(
+                                    metadata,
+                                )
+                                .ok()
+                            })
+                            .map(|image| image.into_content(&result.content))
                     } else {
                         None
                     };
