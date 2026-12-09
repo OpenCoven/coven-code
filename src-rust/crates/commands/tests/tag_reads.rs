@@ -198,7 +198,6 @@ fn tag_read_worker() {
                 _ => match result {
                     CommandResult::Error(message) => {
                         assert!(message.contains("Could not list tags"), "{message}");
-                        assert!(message.contains(id), "{message}");
                         assert!(
                             message.contains(expected_error.as_ref().unwrap()),
                             "{message}"

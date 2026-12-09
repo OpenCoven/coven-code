@@ -566,13 +566,11 @@ impl NamedCommand for TagCommand {
                     Err(e) => {
                         if let Some(error) = e.downcast_ref::<serde_json::Error>() {
                             CommandResult::Error(format!(
-                                "Could not list tags for session '{session_id}': invalid session JSON ({:?}) at line {} column {}",
+                                "Could not list tags: invalid session JSON ({:?}) at line {} column {}",
                                 error.classify(), error.line(), error.column()
                             ))
                         } else {
-                            CommandResult::Error(format!(
-                                "Could not list tags for session '{session_id}': {e}"
-                            ))
+                            CommandResult::Error(format!("Could not list tags: {e}"))
                         }
                     }
                 }
