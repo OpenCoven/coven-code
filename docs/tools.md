@@ -897,6 +897,7 @@ What the model sees and sends:
 - `type_text` sends each character as its keysym (up to 10,000 characters per action). Control characters other than newline and tab are refused before anything is sent.
 - `get_cursor_position` reports the last position the tool sent; VNC cannot read the remote cursor.
 - Each approval prompt reads `computer (remote screen): <action>`, and the tool stays Dangerous.
+- **Workspace-scoped runs** (OpenCoven Chat's familiar turns) are non-interactive and normally offer only file and shell tools. With a remote screen configured, they also offer `computer`, and allow its actions without asking: naming the screen for the familiar is the owner's grant. A `deny` rule for `computer` still refuses it. Without a remote screen, a scoped run never offers `computer`, and the tool refuses to touch this machine's desktop during one.
 
 Limits:
 

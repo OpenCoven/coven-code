@@ -188,6 +188,17 @@ impl Tool for ComputerUseTool {
             return crate::remote_screen::execute(&params).await;
         }
 
+        // A workspace-scoped run offers this tool only for a remote screen
+        // (see workspace_scope::permits_tool). Never reach this machine's
+        // desktop from one, even if the configuration changed mid-run.
+        if crate::workspace_scope::active() {
+            return ToolResult::error(
+                "The computer tool can't control this machine during a workspace-scoped run. \
+                 Name a remote screen for this familiar to let it work on another Mac."
+                    .to_string(),
+            );
+        }
+
         // Permission gate
         let desc = format!("computer: {}", params.action);
         if let Err(e) = ctx.check_permission(self.name(), &desc, false) {
