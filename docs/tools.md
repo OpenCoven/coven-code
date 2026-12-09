@@ -870,6 +870,42 @@ This tool has the highest blast radius of any tool in Coven Code. It requires ex
 
 Requires a display server (X11, Wayland, or Windows Desktop). Not available in headless environments.
 
+#### Remote screen (a Mac on your tailnet)
+
+The same `computer` tool can work on another Mac instead of this machine, over macOS Screen Sharing (VNC). Coven sets three environment variables for a familiar that names a remote screen; when `COVEN_REMOTE_SCREEN_URL` is unset, the tool behaves as described above.
+
+| Variable | Meaning |
+|----------|---------|
+| `COVEN_REMOTE_SCREEN_URL` | `vnc://host` or `vnc://host:port` (port 5900 by default). Nothing else: no user name, password, path or query. |
+| `COVEN_REMOTE_SCREEN_USER` | The Mac account to sign in as. Not secret. |
+| `COVEN_REMOTE_SCREEN_KEYCHAIN_SERVICE` | The OS keychain service whose item for that account holds the Mac's password: the macOS Keychain, the Windows Credential Manager, or the Linux kernel keyring (keyutils). The password is never read from the environment, the command line or a file. |
+
+The remote mode works in every build: it does not need the `computer-use` feature, which only adds this machine's own mouse, keyboard and screen. With a remote screen configured, a build without that feature offers the `computer` tool too.
+
+How it connects:
+
+- **Tailscale only.** The host name is resolved once. Every address it resolves to must be a Tailscale address (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), and the tool connects only to those addresses. A name that does not resolve is refused. After the connection opens, this machine's end of it must also have a Tailscale address.
+- **Apple Remote Desktop sign-in only** (RFB security type 30: Diffie-Hellman, MD5, AES-128). Servers that offer only no authentication or only a VNC password are refused, as are RFB versions before 3.7, where the server picks the security type. User names and passwords are limited to 63 bytes.
+- **Shared session.** The tool asks to share the screen, so other viewers, such as OpenCoven Chat's Screen tab, stay connected and show what the familiar does.
+- **One connection per engine process**, kept between actions. If it fails, the action reports the error and the next action reconnects.
+
+What the model sees and sends:
+
+- `screenshot` returns the remote screen as a JPEG image block, scaled to fit 1366x768 with its proportions kept. Its text names the screen's real size and the size shown. The first screenshot transfers the whole screen (Raw encoding); later ones ask only for changes.
+- Coordinates are in the latest screenshot's pixels and are mapped to the remote pixel under the centre of each screenshot pixel, so a click lands where the screenshot shows it.
+- `key` takes xdotool-style chords such as `cmd+shift+s`. Under Apple Remote Desktop sign-in, Command is sent as `Hyper_L` and Option as `Meta_L`, as macOS Screen Sharing expects; `cmd`, `command`, `super`, `meta` and `win` mean Command, and `alt`, `option` and `opt` mean Option.
+- `type_text` sends each character as its keysym (up to 10,000 characters per action). Control characters other than newline and tab are refused before anything is sent.
+- `get_cursor_position` reports the last position the tool sent; VNC cannot read the remote cursor.
+- Each approval prompt reads `computer (remote screen): <action>`, and the tool stays Dangerous.
+
+Limits:
+
+- VNC does not encrypt the screen or the input. Tailscale's WireGuard tunnel is the only encryption, which is why it is required.
+- The route check is not server identity verification: the tool does not cryptographically authenticate the Mac.
+- `100.64.0.0/10` is also the carrier-grade NAT range, so an ISP that uses it can make an address look like a tailnet address.
+- On macOS, the Keychain asks before the engine reads an item another app created.
+- Screenshots reach the model as images with the Anthropic API. Providers that take only text in tool results (Codex) receive the description without the picture.
+
 ---
 
 ### StructuredOutput
