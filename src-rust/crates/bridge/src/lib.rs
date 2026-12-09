@@ -26,6 +26,31 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+/// Refuses to send the bridge token anywhere but HTTPS, or plain HTTP to this
+/// machine (`localhost`, `127.0.0.0/8`, `::1`), which local test servers and
+/// development proxies use. Plain HTTP to any other host would expose the
+/// bearer token on the network.
+fn require_secure_transport(url: &str, operation: &str) -> anyhow::Result<()> {
+    let parsed =
+        reqwest::Url::parse(url).with_context(|| format!("{operation}: invalid server URL"))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(parsed.host_str().unwrap_or_default()) => Ok(()),
+        _ => anyhow::bail!(
+            "{operation}: refusing to send the session token over plain HTTP to a non-local \
+             server. Use an https:// server URL."
+        ),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 // ---------------------------------------------------------------------------
 // JWT utilities
 // ---------------------------------------------------------------------------
@@ -451,6 +476,7 @@ impl BridgeSession {
             .ok_or_else(|| anyhow::anyhow!("Bridge register: no session token"))?;
 
         let url = format!("{}/api/claude_code/sessions", self.config.server_url);
+        require_secure_transport(&url, "Bridge register")?;
 
         let body = serde_json::json!({
             "session_id": self.session_id,
@@ -502,6 +528,11 @@ impl BridgeSession {
             self.config.server_url, self.session_id
         );
 
+        if let Err(error) = require_secure_transport(&url, "Bridge deregister") {
+            warn!(session_id = %self.session_id, error = %error, "Bridge deregister skipped");
+            return;
+        }
+
         debug!(session_id = %self.session_id, "Deregistering bridge session");
 
         match self.http.delete(&url).bearer_auth(token).send().await {
@@ -548,9 +579,7 @@ impl BridgeSession {
             self.config.server_url, self.session_id
         );
 
-        if !url.starts_with("https://") {
-            anyhow::bail!("Bridge poll: refusing to send sensitive data over non-HTTPS transport");
-        }
+        require_secure_transport(&url, "Bridge poll")?;
 
         let resp = self
             .http
@@ -605,6 +634,8 @@ impl BridgeSession {
             "{}/api/claude_code/sessions/{}/events",
             self.config.server_url, self.session_id
         );
+
+        require_secure_transport(&url, "Bridge upload")?;
 
         let body = serde_json::json!({ "events": events });
 
@@ -952,6 +983,7 @@ pub async fn start_bridge_session(
         .context("start_bridge_session: failed to build HTTP client")?;
 
     let register_url = format!("{}/api/bridge/sessions", server_url);
+    require_secure_transport(&register_url, "start_bridge_session")?;
 
     debug!(
         session_id = %session_id,
@@ -1051,6 +1083,7 @@ pub async fn poll_bridge_messages(
         "{}/api/bridge/sessions/{}/messages",
         server_url, info.session_id
     );
+    require_secure_transport(&base_url, "poll_bridge_messages")?;
 
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(35))
@@ -1139,6 +1172,7 @@ pub async fn post_bridge_response(
         "{}/api/bridge/sessions/{}/messages/{}/response",
         server_url, info.session_id, msg_id
     );
+    require_secure_transport(&url, "post_bridge_response")?;
 
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -1200,6 +1234,7 @@ pub async fn post_bridge_event(info: &BridgeSessionInfo, payload: String) -> any
         "{}/api/bridge/sessions/{}/events",
         server_url, info.session_id
     );
+    require_secure_transport(&url, "post_bridge_event")?;
 
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
@@ -1609,6 +1644,41 @@ pub use reqwest;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bridge_token_goes_only_over_https_or_to_this_machine() {
+        use super::require_secure_transport as check;
+        for allowed in [
+            "https://claude.ai/api/claude_code/sessions",
+            "https://example.com:8443/x",
+            "http://127.0.0.1:4000/api/claude_code/sessions",
+            "http://127.9.9.9/x",
+            "http://localhost:8080/x",
+            "http://LOCALHOST/x",
+            "http://[::1]:9000/x",
+        ] {
+            assert!(check(allowed, "test").is_ok(), "{allowed}");
+        }
+        for refused in [
+            "http://claude.ai/api/claude_code/sessions",
+            "http://10.0.0.5/x",
+            "http://100.64.0.1/x",
+            "http://localhost.example.com/x",
+            "http://127.0.0.1.example.com/x",
+            "http://[::ffff:8.8.8.8]/x",
+            "ftp://127.0.0.1/x",
+            "not a url",
+        ] {
+            assert!(check(refused, "test").is_err(), "{refused}");
+        }
+        let message = check("http://claude.ai/x", "Bridge poll")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.starts_with("Bridge poll: refusing to send the session token"),
+            "{message}"
+        );
+    }
+
     use super::*;
 
     struct LocalBridge {
