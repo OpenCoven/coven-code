@@ -7322,7 +7322,7 @@ async fn auth_status(json_output: bool) {
         } else {
             println!("Logged in.");
             println!("  API provider: {}", api_provider);
-            println!("  Billing: {}", billing_mode);
+            println!("  Billing: configured");
             if let Some(ref method) = login_method {
                 println!("  Login method: {}", method);
             }
