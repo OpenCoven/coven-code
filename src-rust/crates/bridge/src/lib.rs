@@ -548,6 +548,10 @@ impl BridgeSession {
             self.config.server_url, self.session_id
         );
 
+        if !url.starts_with("https://") {
+            anyhow::bail!("Bridge poll: refusing to send sensitive data over non-HTTPS transport");
+        }
+
         let resp = self
             .http
             .get(&url)
