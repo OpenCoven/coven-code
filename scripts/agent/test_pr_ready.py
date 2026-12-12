@@ -14,6 +14,7 @@ pr_ready = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pr_ready)
 
 HEAD = "a" * 40
+BASE = "b" * 40
 
 
 def pull(mergeable=True, merge_state="clean", **extra):
@@ -24,7 +25,7 @@ def pull(mergeable=True, merge_state="clean", **extra):
         "draft": False,
         "merged": False,
         "head": {"sha": HEAD},
-        "base": {"ref": "main"},
+        "base": {"ref": "main", "sha": BASE},
         "mergeable": mergeable,
         "mergeable_state": merge_state,
     }
@@ -361,6 +362,25 @@ class ScriptTests(unittest.TestCase):
         result = self.script("7")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(f"the head moved to {'b' * 40} during the check", result.stdout)
+
+    def test_base_commit_that_moves_during_the_check_is_not_ready(self):
+        new_base = "c" * 40
+        self.write("pulls.json", [pull(), pull(base={"ref": "main", "sha": new_base})])
+        result = self.script("7")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("base changed during the check; rerun", result.stdout)
+
+    def test_pr_retargeted_to_a_branch_with_the_same_sha_is_not_ready(self):
+        self.write("pulls.json", [pull(), pull(base={"ref": "release", "sha": BASE})])
+        result = self.script("7")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("base changed during the check; rerun", result.stdout)
+
+    def test_compares_the_captured_base_commit_instead_of_the_branch_name(self):
+        self.write("pulls.json", [pull()])
+        result = self.script("7")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"repos/OpenCoven/coven-code/compare/{BASE}...{HEAD}", [c[1] for c in self.calls()])
 
     def test_require_workflow_option(self):
         self.write("pulls.json", [pull()])

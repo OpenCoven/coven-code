@@ -5,7 +5,7 @@ usage: pr-ready.sh <pr> [--repo OWNER/NAME] [--min-checks N] [--require-workflow
 
 Reads the pull request through the REST API (`gh api`) and prints:
 - the head SHA;
-- whether the PR's base branch on GitHub (main) is an ancestor of the head;
+- whether the captured PR base commit is an ancestor of the head;
 - mergeable and mergeable_state, retried while GitHub reports them as unknown;
 - the latest run for each check name, the latest run of each workflow (which
   catches a workflow whose jobs have not started), and the latest commit
@@ -21,6 +21,7 @@ pull_request runs, so they cannot stand in for a failed one.
 READY covers only the runs that exist. Right after a push GitHub may not have
 created every workflow run yet, so pass --require-workflow for the workflows
 the change must run (for example "Rust CI" and "TUI Tests" for src-rust/).
+If the PR head or base changes while collecting checks, rerun the command.
 
 Environment: PR_READY_TRIES (default 12) and PR_READY_DELAY (seconds, default
 10) bound the wait for a known mergeable state, about two minutes in all.
@@ -285,12 +286,15 @@ def main(argv=None):
     try:
         pull, used = fetch_pull(repo, args.pr, tries, delay)
         head = (pull.get("head") or {}).get("sha")
-        base = (pull.get("base") or {}).get("ref") or "main"
+        base = pull.get("base") or {}
+        base_ref, base_sha = base.get("ref"), base.get("sha")
         if not head:
             raise ApiError(f"PR #{args.pr} has no head SHA")
+        if not base_ref or not base_sha:
+            raise ApiError(f"PR #{args.pr} has no base ref or SHA")
         compare = gh_json(
             [
-                f"repos/{repo}/compare/{base}...{head}",
+                f"repos/{repo}/compare/{base_sha}...{head}",
                 "--jq",
                 "{status, ahead_by, behind_by}",
             ]
@@ -310,8 +314,11 @@ def main(argv=None):
             ),
             key="workflow_runs",
         )
-        # A push during the calls above would make the verdict describe an old head.
-        now = (gh_json([f"repos/{repo}/pulls/{args.pr}"]).get("head") or {}).get("sha")
+        # A push or retarget during the calls above invalidates the snapshot.
+        current = gh_json([f"repos/{repo}/pulls/{args.pr}"])
+        now = (current.get("head") or {}).get("sha")
+        current_base = current.get("base") or {}
+        base_changed = (current_base.get("ref"), current_base.get("sha")) != (base_ref, base_sha)
     except ApiError as error:
         print(f"pr-ready: {error}", file=sys.stderr)
         return 2
@@ -334,6 +341,8 @@ def main(argv=None):
         return 2
     if now != head:
         reasons.append(f"the head moved to {now} during the check; rerun")
+    if base_changed:
+        reasons.append("the base changed during the check; rerun")
     print("\n".join(lines))
     print(verdict_line(reasons))
     return 0 if not reasons else 1
