@@ -1131,14 +1131,16 @@ pub async fn post_bridge_response(
         .or_else(|_| std::env::var("CLAUDE_BRIDGE_BASE_URL"))
         .unwrap_or_else(|_| "https://claude.ai".to_string());
 
-    // Validate IDs before URL interpolation.
+    if !server_url.starts_with("https://") {
+        anyhow::bail!("post_bridge_response: insecure bridge URL (HTTPS required)");
+    }
+
+    // Validate IDs before transmission.
     BridgeConfig::validate_id(&info.session_id, "session_id")?;
     BridgeConfig::validate_id(msg_id, "msg_id")?;
 
-    let url = format!(
-        "{}/api/bridge/sessions/{}/messages/{}/response",
-        server_url, info.session_id, msg_id
-    );
+    // Avoid placing sensitive identifiers in URL path segments.
+    let url = format!("{}/api/bridge/response", server_url);
 
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -1147,6 +1149,8 @@ pub async fn post_bridge_response(
         .context("post_bridge_response: failed to build HTTP client")?;
 
     let body = serde_json::json!({
+        "session_id": info.session_id,
+        "msg_id": msg_id,
         "content": content,
         "done": done,
     });
