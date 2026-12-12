@@ -6788,8 +6788,8 @@ async fn handle_auth_command(args: &[String]) -> anyhow::Result<()> {
             {
                 Ok(result) => {
                     println!("Successfully logged in!");
-                    if let Some(email) = &result.tokens.email {
-                        println!("  Account: {}", email);
+                    if result.tokens.email.is_some() {
+                        println!("  Account: linked");
                     }
                     if result.use_bearer_auth {
                         println!("  Auth method: claude.ai");
