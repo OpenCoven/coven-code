@@ -485,20 +485,39 @@ fn abandon_interactive_turn(
 const RUNTIME_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn main() -> anyhow::Result<()> {
+    // Chat and Coven ask for these before each run. Neither standalone
+    // query needs async workers. Leave mixed arguments to normal dispatch.
+    let raw_args: Vec<String> = std::env::args().collect();
+    if let [_, flag] = raw_args.as_slice() {
+        match flag.as_str() {
+            "--run-budget-capabilities" => {
+                // Discovery must precede home migration and settings access.
+                println!("{}", run_budget::capabilities());
+                return Ok(());
+            }
+            "--version" | "-V" => {
+                claurst_core::home_migration::migrate_if_needed();
+                println!("coven-code {}", APP_VERSION);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     // A panic in `run` would drop the runtime while unwinding, which waits
     // without a limit; shut it down first, then go on unwinding.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(run())));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(run(raw_args))
+    }));
     runtime.shutdown_timeout(RUNTIME_EXIT_GRACE);
     result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-async fn run() -> anyhow::Result<()> {
+async fn run(raw_args: Vec<String>) -> anyhow::Result<()> {
     use claurst_tools::workspace_scope;
     use std::path::Path;
-    let raw_args: Vec<String> = std::env::args().collect();
     match raw_args.get(1).map(String::as_str) {
         Some(workspace_scope::KERNEL_PROBE) => {
             return Ok(workspace_scope::kernel_probe(&raw_args[2..])?);
@@ -518,11 +537,6 @@ async fn run() -> anyhow::Result<()> {
             return Ok(());
         }
         _ => {}
-    }
-    // Capability detection must not load credentials, migrate state, or launch work.
-    if raw_args.len() == 2 && raw_args[1] == "--run-budget-capabilities" {
-        println!("{}", run_budget::capabilities());
-        return Ok(());
     }
     // Perform a best-effort, non-fatal relocation of the engine home from the
     // legacy ~/.coven-code/ to ~/.coven/code/ when running under the unified
