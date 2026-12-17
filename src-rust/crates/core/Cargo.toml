@@ -103,7 +103,7 @@ tokio-tungstenite = { workspace = true }
 futures = { workspace = true }
 rusqlite = { workspace = true }
 # Optional: real audio capture for voice input (gated behind the `voice` feature)
-cpal = { version = "0.15", optional = true }
+cpal = { version = "0.18", optional = true }
 
 [target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))'.dependencies]
 rustix = { workspace = true }
