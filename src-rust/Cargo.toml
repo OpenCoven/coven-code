@@ -89,6 +89,12 @@ qrcode = "0.14"
 rusqlite = { version = "0.41", features = ["bundled"] }
 icy_sixel = "0.5"
 image = { version = "0.25", features = ["png", "jpeg"] }
+# Remote screen for the computer tool: Apple Remote Desktop sign-in over RFB
+# and the macOS Keychain / Windows Credential Manager / Linux keyutils.
+aes = "0.8"
+md-5 = "0.10"
+num-bigint = "0.4"
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native"] }
 
 # Text processing
 brush-parser = "=0.5.0"

@@ -29,7 +29,14 @@ base64 = { workspace = true }
 tempfile = { workspace = true }
 enigo = { workspace = true, optional = true }
 xcap = { workspace = true, optional = true }
-image = { workspace = true, optional = true }
+image = { workspace = true }
+# Remote screen (computer tool over VNC on a tailnet).
+aes = { workspace = true }
+md-5 = { workspace = true }
+num-bigint = { workspace = true }
+keyring = { workspace = true }
+getrandom = { workspace = true }
+url = { workspace = true }
 
 # PTY support — used by PtyBashTool on Unix
 portable-pty = "0.9"
@@ -48,7 +55,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [features]
-computer-use = ["dep:enigo", "dep:xcap", "dep:image"]
+computer-use = ["dep:enigo", "dep:xcap"]
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }

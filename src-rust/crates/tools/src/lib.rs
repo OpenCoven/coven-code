@@ -42,6 +42,7 @@ pub mod notebook_edit;
 pub mod powershell;
 mod process_tree;
 pub mod pty_bash;
+pub mod remote_screen;
 pub mod remote_trigger;
 pub mod repl_tool;
 pub mod send_message;
@@ -712,58 +713,78 @@ pub trait Tool: Send + Sync {
     }
 }
 
-/// Built-in tool names in the same order as [`all_tools`].
-pub const BUILTIN_TOOL_NAMES: &[&str] = &[
-    claurst_core::constants::TOOL_NAME_BASH,
-    claurst_core::constants::TOOL_NAME_FILE_READ,
-    claurst_core::constants::TOOL_NAME_FILE_EDIT,
-    claurst_core::constants::TOOL_NAME_FILE_WRITE,
-    claurst_core::constants::TOOL_NAME_BATCH_EDIT,
-    claurst_core::constants::TOOL_NAME_APPLY_PATCH,
-    claurst_core::constants::TOOL_NAME_GLOB,
-    claurst_core::constants::TOOL_NAME_GREP,
-    claurst_core::constants::TOOL_NAME_WEB_FETCH,
-    claurst_core::constants::TOOL_NAME_WEB_SEARCH,
-    claurst_core::constants::TOOL_NAME_NOTEBOOK_EDIT,
-    claurst_core::constants::TOOL_NAME_TASK_CREATE,
-    claurst_core::constants::TOOL_NAME_TASK_GET,
-    claurst_core::constants::TOOL_NAME_TASK_UPDATE,
-    claurst_core::constants::TOOL_NAME_TASK_LIST,
-    claurst_core::constants::TOOL_NAME_TASK_STOP,
-    claurst_core::constants::TOOL_NAME_TASK_OUTPUT,
-    claurst_core::constants::TOOL_NAME_TODO_WRITE,
-    claurst_core::constants::TOOL_NAME_ASK_USER,
-    claurst_core::constants::TOOL_NAME_ENTER_PLAN_MODE,
-    claurst_core::constants::TOOL_NAME_EXIT_PLAN_MODE,
-    "PowerShell",
-    "Sleep",
-    "CronCreate",
-    "CronDelete",
-    "CronList",
-    "EnterWorktree",
-    "ExitWorktree",
-    "ListMcpResources",
-    "ReadMcpResource",
-    "ToolSearch",
-    "Brief",
-    "Config",
-    "SendMessage",
-    "Skill",
-    "LSP",
-    "REPL",
-    "TeamCreate",
-    "TeamDelete",
-    "StructuredOutput",
-    "mcp__auth",
-    "RemoteTrigger",
-    "monitor",
-    "GoalComplete",
-    #[cfg(feature = "computer-use")]
-    "computer",
-];
+/// The built-in tool names, in the same order as [`all_tools`], followed by
+/// any extra names given.
+macro_rules! builtin_tool_names {
+    ($($extra:expr),*) => {
+        &[
+        claurst_core::constants::TOOL_NAME_BASH,
+        claurst_core::constants::TOOL_NAME_FILE_READ,
+        claurst_core::constants::TOOL_NAME_FILE_EDIT,
+        claurst_core::constants::TOOL_NAME_FILE_WRITE,
+        claurst_core::constants::TOOL_NAME_BATCH_EDIT,
+        claurst_core::constants::TOOL_NAME_APPLY_PATCH,
+        claurst_core::constants::TOOL_NAME_GLOB,
+        claurst_core::constants::TOOL_NAME_GREP,
+        claurst_core::constants::TOOL_NAME_WEB_FETCH,
+        claurst_core::constants::TOOL_NAME_WEB_SEARCH,
+        claurst_core::constants::TOOL_NAME_NOTEBOOK_EDIT,
+        claurst_core::constants::TOOL_NAME_TASK_CREATE,
+        claurst_core::constants::TOOL_NAME_TASK_GET,
+        claurst_core::constants::TOOL_NAME_TASK_UPDATE,
+        claurst_core::constants::TOOL_NAME_TASK_LIST,
+        claurst_core::constants::TOOL_NAME_TASK_STOP,
+        claurst_core::constants::TOOL_NAME_TASK_OUTPUT,
+        claurst_core::constants::TOOL_NAME_TODO_WRITE,
+        claurst_core::constants::TOOL_NAME_ASK_USER,
+        claurst_core::constants::TOOL_NAME_ENTER_PLAN_MODE,
+        claurst_core::constants::TOOL_NAME_EXIT_PLAN_MODE,
+        "PowerShell",
+        "Sleep",
+        "CronCreate",
+        "CronDelete",
+        "CronList",
+        "EnterWorktree",
+        "ExitWorktree",
+        "ListMcpResources",
+        "ReadMcpResource",
+        "ToolSearch",
+        "Brief",
+        "Config",
+        "SendMessage",
+        "Skill",
+        "LSP",
+        "REPL",
+        "TeamCreate",
+        "TeamDelete",
+        "StructuredOutput",
+        "mcp__auth",
+        "RemoteTrigger",
+        "monitor",
+        "GoalComplete",
+            $($extra),*
+        ]
+    };
+}
+
+/// Built-in tool names in the same order as [`all_tools`], without the
+/// `computer` tool.
+pub const BUILTIN_TOOL_NAMES: &[&str] = builtin_tool_names!();
+const BUILTIN_TOOL_NAMES_WITH_COMPUTER: &[&str] = builtin_tool_names!("computer");
+
+/// Whether the `computer` tool is offered: always in builds with the
+/// `computer-use` feature, and in any build when a remote screen is
+/// configured (see [`remote_screen`]).
+pub fn computer_tool_enabled() -> bool {
+    cfg!(feature = "computer-use") || remote_screen::configured()
+}
 
 pub fn all_tool_names() -> &'static [&'static str] {
-    BUILTIN_TOOL_NAMES
+    if computer_tool_enabled() {
+        BUILTIN_TOOL_NAMES_WITH_COMPUTER
+    } else {
+        BUILTIN_TOOL_NAMES
+    }
 }
 
 /// Return all built-in tools (excluding AgentTool, which lives in cc-query).
@@ -773,7 +794,7 @@ pub fn all_tools() -> Vec<Box<dyn Tool>> {
     } else {
         Box::new(PtyBashTool)
     };
-    let tools: Vec<Box<dyn Tool>> = vec![
+    let mut tools: Vec<Box<dyn Tool>> = vec![
         bash,
         Box::new(FileReadTool),
         Box::new(FileEditTool),
@@ -818,10 +839,10 @@ pub fn all_tools() -> Vec<Box<dyn Tool>> {
         Box::new(RemoteTriggerTool),
         Box::new(MonitorTool),
         Box::new(GoalCompleteTool),
-        // Computer Use is only available when compiled with the feature flag.
-        #[cfg(feature = "computer-use")]
-        Box::new(computer_use::ComputerUseTool),
     ];
+    if computer_tool_enabled() {
+        tools.push(Box::new(computer_use::ComputerUseTool));
+    }
     tools
         .into_iter()
         .filter(|tool| !workspace_scope::active() || workspace_scope::permits_tool(tool.name()))
@@ -883,8 +904,7 @@ pub fn find_tool(name: &str) -> Option<Box<dyn Tool>> {
         "RemoteTrigger" => Some(Box::new(RemoteTriggerTool)),
         "monitor" => Some(Box::new(MonitorTool)),
         "GoalComplete" => Some(Box::new(GoalCompleteTool)),
-        #[cfg(feature = "computer-use")]
-        "computer" | "ComputerUse" => Some(Box::new(ComputerUseTool)),
+        "computer" | "ComputerUse" if computer_tool_enabled() => Some(Box::new(ComputerUseTool)),
         _ => None,
     }
 }

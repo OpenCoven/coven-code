@@ -46,12 +46,42 @@ const DISPLAY_WIDTH_PX: u32 = 1920;
 const DISPLAY_HEIGHT_PX: u32 = 1080;
 
 /// Maximum dimensions the API accepts for screenshots.
-#[allow(dead_code)]
-const MAX_SCREENSHOT_WIDTH: u32 = 1366;
-#[allow(dead_code)]
-const MAX_SCREENSHOT_HEIGHT: u32 = 768;
-#[allow(dead_code)]
-const JPEG_QUALITY: u8 = 75;
+pub(crate) const MAX_SCREENSHOT_WIDTH: u32 = 1366;
+pub(crate) const MAX_SCREENSHOT_HEIGHT: u32 = 768;
+pub(crate) const JPEG_QUALITY: u8 = 75;
+
+/// A screenshot carried in a tool result's metadata, so the query loop can
+/// send it to the model as an image block rather than as text.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct ToolImage {
+    pub media_type: String,
+    /// Base64, without a `data:` prefix.
+    pub data: String,
+}
+
+impl ToolImage {
+    pub fn into_metadata(self) -> Value {
+        json!({ "media_type": self.media_type, "data": self.data })
+    }
+
+    /// The tool result content: the text, then the image.
+    pub fn into_content(self, text: &str) -> claurst_core::types::ToolResultContent {
+        use claurst_core::types::{ContentBlock, ImageSource, ToolResultContent};
+        ToolResultContent::Blocks(vec![
+            ContentBlock::Text {
+                text: text.to_string(),
+            },
+            ContentBlock::Image {
+                source: ImageSource {
+                    source_type: "base64".to_string(),
+                    media_type: Some(self.media_type),
+                    data: Some(self.data),
+                    url: None,
+                },
+            },
+        ])
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Tool struct
@@ -66,6 +96,13 @@ impl Tool for ComputerUseTool {
     }
 
     fn description(&self) -> &str {
+        if crate::remote_screen::configured() {
+            return "Control a remote Mac over Screen Sharing: take screenshots, move the mouse, \
+                    click, type text, press keyboard shortcuts, scroll, and drag. \
+                    Use `screenshot` first to see the current state of the screen. \
+                    Coordinates are in pixels of the latest screenshot, from its top-left corner. \
+                    `cmd` is Command and `alt` is Option.";
+        }
         "Control the computer: take screenshots, move the mouse, click, type text, \
          press keyboard shortcuts, scroll, and drag. \
          Use `screenshot` first to see the current state of the screen. \
@@ -141,6 +178,26 @@ impl Tool for ComputerUseTool {
             Ok(p) => p,
             Err(e) => return ToolResult::error(format!("Invalid computer-use input: {}", e)),
         };
+
+        // A configured remote screen takes the place of this machine's.
+        if crate::remote_screen::configured() {
+            let desc = format!("computer (remote screen): {}", params.action);
+            if let Err(e) = ctx.check_permission(self.name(), &desc, false) {
+                return ToolResult::error(e.to_string());
+            }
+            return crate::remote_screen::execute(&params).await;
+        }
+
+        // A workspace-scoped run offers this tool only for a remote screen
+        // (see workspace_scope::permits_tool). Never reach this machine's
+        // desktop from one, even if the configuration changed mid-run.
+        if crate::workspace_scope::active() {
+            return ToolResult::error(
+                "The computer tool can't control this machine during a workspace-scoped run. \
+                 Name a remote screen for this familiar to let it work on another Mac."
+                    .to_string(),
+            );
+        }
 
         // Permission gate
         let desc = format!("computer: {}", params.action);
@@ -810,6 +867,31 @@ mod tests {
             ComputerUseTool.permission_level(),
             PermissionLevel::Dangerous
         );
+    }
+
+    #[test]
+    fn test_tool_image_round_trips_and_becomes_text_then_image() {
+        use claurst_core::types::{ContentBlock, ToolResultContent};
+        let image = ToolImage {
+            media_type: "image/jpeg".to_string(),
+            data: "AAAA".to_string(),
+        };
+        let back: ToolImage = serde_json::from_value(image.clone().into_metadata()).unwrap();
+        assert_eq!(back, image);
+        let ToolResultContent::Blocks(blocks) = image.into_content("Screenshot.") else {
+            panic!("expected blocks");
+        };
+        assert!(matches!(&blocks[0], ContentBlock::Text { text } if text == "Screenshot."));
+        let ContentBlock::Image { source } = &blocks[1] else {
+            panic!("expected an image block");
+        };
+        assert_eq!(source.source_type, "base64");
+        assert_eq!(source.media_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(source.data.as_deref(), Some("AAAA"));
+        // The block serializes in the Anthropic Messages API's shape.
+        let json = serde_json::to_value(&blocks[1]).unwrap();
+        assert_eq!(json["type"], "image");
+        assert_eq!(json["source"]["type"], "base64");
     }
 
     #[test]
