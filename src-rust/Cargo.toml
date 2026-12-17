@@ -87,7 +87,7 @@ urlencoding = "2"
 open = "5"
 qrcode = "0.14"
 rusqlite = { version = "0.41", features = ["bundled"] }
-icy_sixel = "0.5"
+icy_sixel = "0.7"
 image = { version = "0.25", features = ["png", "jpeg"] }
 
 # Text processing
