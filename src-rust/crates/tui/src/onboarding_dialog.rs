@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::prelude::Stylize;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
 use ratatui::Frame;
 
 use crate::overlays::centered_rect;
@@ -133,7 +133,12 @@ pub fn render_onboarding_dialog(frame: &mut Frame, state: &OnboardingDialogState
 
     let dialog_width = 72u16.min(area.width.saturating_sub(4));
     let dialog_height = 26u16.min(area.height.saturating_sub(4));
-    let dialog_area = centered_rect(dialog_width, dialog_height, area);
+    // Give up the outer margin before sacrificing a provider row or key.
+    let dialog_area = if state.is_provider_setup() {
+        centered_rect(dialog_width.max(28), dialog_height.max(6), area)
+    } else {
+        centered_rect(dialog_width, dialog_height, area)
+    };
 
     frame.render_widget(Clear, dialog_area);
 
@@ -182,31 +187,21 @@ fn render_provider_setup_page(frame: &mut Frame, area: Rect) {
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(Line::from(vec![
-            Span::styled("─── ", Style::default().fg(pink)),
-            Span::styled(
-                " Connect a Provider ",
-                Style::default().fg(pink).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ───", Style::default().fg(pink)),
-        ]))
+        .title_top(Line::styled(
+            " Connect a Provider ",
+            Style::default().fg(pink).add_modifier(Modifier::BOLD),
+        ))
+        .title_top(
+            Line::styled(
+                " esc ",
+                Style::default().fg(esc_red).add_modifier(Modifier::BOLD),
+            )
+            .right_aligned(),
+        )
         .border_style(Style::default().fg(pink));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    Paragraph::new(Line::from(Span::styled(
-        " esc ",
-        Style::default().fg(esc_red).add_modifier(Modifier::BOLD),
-    )))
-    .render(
-        Rect {
-            x: area.x + area.width.saturating_sub(6),
-            y: area.y,
-            width: 5,
-            height: 1,
-        },
-        frame.buffer_mut(),
-    );
 
     let sep = "  ─────────────────────────────────────────────────";
 
@@ -225,19 +220,17 @@ fn render_provider_setup_page(frame: &mut Frame, area: Rect) {
         Line::from(""),
     ];
 
+    let numbered = |index: usize, entry: &ProviderEntry| {
+        Line::from(vec![
+            Span::styled(
+                format!("  {}  ", index + 1),
+                Style::default().fg(pink).bold(),
+            ),
+            Span::styled(entry.name, Style::default().fg(Color::White).bold()),
+        ])
+    };
     for (i, entry) in PROVIDER_ENTRIES.iter().enumerate() {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("  {}  ", i + 1),
-                Style::default().fg(pink).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                entry.name,
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
+        lines.push(numbered(i, entry));
         lines.push(Line::from(vec![
             Span::styled("     › ", Style::default().fg(pink)),
             Span::styled(
@@ -276,9 +269,43 @@ fn render_provider_setup_page(frame: &mut Frame, area: Rect) {
         ]),
     ]);
 
-    Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .render(inner, frame.buffer_mut());
+    // Wrapping explanatory text can push later providers and the setup
+    // keys off screen. Reserve one row per choice and one for the actions.
+    let height = usize::from(inner.height);
+    let width = usize::from(inner.width);
+    if lines.len() > height || lines.iter().any(|line| line.width() > width) {
+        lines.clear();
+        let count = PROVIDER_ENTRIES.len();
+        let details = height >= count * 2 + 2;
+        if height >= count * 2 + 3 {
+            lines.push(Line::from("  No credentials found."));
+        }
+        for (i, entry) in PROVIDER_ENTRIES.iter().enumerate() {
+            lines.push(numbered(i, entry));
+            if details {
+                lines.push(Line::from(vec![
+                    Span::raw("     "),
+                    Span::styled(entry.title, Style::default().fg(Color::Yellow)),
+                ]));
+            }
+        }
+        if height >= count * 2 + 4 {
+            lines.push(Line::from(""));
+        }
+        let actions = Line::from(vec![
+            Span::styled(format!("  1–{count} or enter"), Style::default().fg(pink)),
+            Span::raw(" setup · esc skip"),
+        ]);
+        lines.push(if actions.width() <= width {
+            actions
+        } else {
+            Line::from("  enter setup · esc skip")
+        });
+        if lines.len() < height {
+            lines.push(Line::from("  Later  /account connect"));
+        }
+    }
+    Paragraph::new(lines).render(inner, frame.buffer_mut());
 }
 
 fn render_welcome_page(frame: &mut Frame, state: &OnboardingDialogState, area: Rect) {
@@ -613,6 +640,42 @@ mod tests {
             !content.to_ascii_lowercase().contains("oauth"),
             "provider setup should not advertise OAuth setup"
         );
+    }
+
+    #[test]
+    fn provider_setup_keeps_numbered_choices_and_actions_visible_in_small_terminals() {
+        let mut state = OnboardingDialogState::new();
+        state.show_provider_setup();
+        for (width, height) in [(44, 16), (80, 12), (32, 10), (28, 6), (50, 24), (80, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| render_onboarding_dialog(frame, &state, frame.area()))
+                .unwrap();
+            let rows: Vec<String> = terminal
+                .backend()
+                .buffer()
+                .content()
+                .chunks(usize::from(width))
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                .collect();
+            let screen = rows.join("\n");
+            for (i, provider) in PROVIDER_ENTRIES.iter().enumerate() {
+                let label = format!("{}  {}", i + 1, provider.name);
+                assert!(
+                    screen.contains(&label),
+                    "missing {label} at {width}×{height}:\n{screen}"
+                );
+            }
+            for action in ["enter", "setup", "esc skip"] {
+                assert!(
+                    screen.contains(action),
+                    "missing {action} at {width}×{height}:\n{screen}"
+                );
+            }
+            if height >= 16 {
+                assert!(screen.contains("/account connect"), "{screen}");
+            }
+        }
     }
 
     #[test]
