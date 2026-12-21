@@ -239,7 +239,7 @@ jobs:
       - name: Build consumer contract test executable
         working-directory: coven-main
         run: |
-          cargo test -p coven-cli --bin coven --locked --no-run --message-format=json > "$RUNNER_TEMP/coven-test-artifacts.jsonl"
+          cargo test -p coven-cli --lib --locked --no-run --message-format=json > "$RUNNER_TEMP/coven-test-artifacts.jsonl"
 
       - name: Run exact consumer engine contract tests
         run: |

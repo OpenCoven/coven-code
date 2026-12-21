@@ -1,6 +1,6 @@
 """Run the consumer's exact engine tests, rejecting empty or skipped success.
 
-Build coven-cli with cargo test --no-run --message-format=json first, then pass
+Build coven-cli with cargo test --lib --no-run --message-format=json first, then pass
 that stdout file as --cargo-artifacts. Runtime state and credentials are isolated.
 This checks the consumer's narrow invocation contract, not hosted conformance.
 """
@@ -27,13 +27,13 @@ def consumer_executable(artifacts):
     for line in artifacts.read_text().splitlines():
         event = json.loads(line)
         if (event.get('reason') == 'compiler-artifact'
-                and event.get('target', {}).get('name') == 'coven'
-                and 'bin' in event.get('target', {}).get('kind', [])
+                and event.get('target', {}).get('name') == 'coven_cli'
+                and 'lib' in event.get('target', {}).get('kind', [])
                 and event.get('profile', {}).get('test') is True
                 and event.get('executable')):
             binaries.add(Path(event['executable']).resolve())
     if len(binaries) != 1:
-        raise ValueError(f'Expected one coven test executable, found {len(binaries)}')
+        raise ValueError(f'Expected one coven_cli library test executable, found {len(binaries)}')
     binary = binaries.pop()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError(f'Consumer test executable is missing or not executable: {binary}')
