@@ -1,7 +1,6 @@
 # Reverse engine contract CI
 
-The `Coven engine contract` job builds Coven Code and the consumer's `coven-cli`
-test binary, then runs exactly these engine-facing consumer tests:
+The `Coven engine contract` job builds Coven Code and the consumer’s `coven_cli` library test executable. The following tests live in the library since OpenCoven/coven#2270.
 
 - `tests::contract_version_output_parses`
 - `tests::contract_auth_status_json_is_machine_readable`
@@ -18,7 +17,7 @@ Run locally from the engine repository, with a consumer checkout at `coven-main`
 
 ```sh
 (cd src-rust && cargo build -p claurst --locked)
-(cd coven-main && cargo test -p coven-cli --bin coven --locked --no-run --message-format=json) > /tmp/coven-test-artifacts.jsonl
+(cd coven-main && cargo test -p coven-cli --lib --locked --no-run --message-format=json) > /tmp/coven-test-artifacts.jsonl
 python3 scripts/test-coven-contract-runner.py
 python3 scripts/run-coven-contract.py \
   --engine "$PWD/src-rust/target/debug/coven-code" \

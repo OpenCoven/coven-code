@@ -68,11 +68,17 @@ print(f'test result: ok. {{count}} passed; 0 failed; {{ignored}} ignored; 0 meas
     def test_cargo_artifact_selection(self):
         self.fixture('success')
         artifacts = self.root / 'cargo.jsonl'
-        record = {'reason': 'compiler-artifact', 'target': {'name': 'coven', 'kind': ['bin']},
+        record = {'reason': 'compiler-artifact', 'target': {'name': 'coven_cli', 'kind': ['lib']},
                   'profile': {'test': True}, 'executable': str(self.binary)}
         artifacts.write_text(json.dumps({'reason': 'build-finished', 'success': True}) + '\n'
                              + json.dumps(record) + '\n')
         self.assertEqual(RUNNER['consumer_executable'](artifacts), self.binary.resolve())
+        # The CLI entry point no longer owns the engine contract tests.
+        for name, kind in [('coven', 'bin'), ('coven_cli', 'bin'), ('coven', 'lib')]:
+            other = dict(record, target={'name': name, 'kind': [kind]})
+            artifacts.write_text(json.dumps(other) + '\n')
+            with self.subTest(name=name, kind=kind), self.assertRaises(ValueError):
+                RUNNER['consumer_executable'](artifacts)
         record['profile']['test'] = False
         artifacts.write_text(json.dumps(record) + '\n')
         with self.assertRaises(ValueError):
