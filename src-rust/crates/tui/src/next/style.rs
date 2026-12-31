@@ -159,12 +159,12 @@ pub fn paint(role: Role, scheme: Scheme) -> RolePaint {
         Role::Text => fg(0xF7F3FA, 0x1A1320),
         Role::TextMuted => fg(0xCBBFD3, 0x5D5265),
         Role::TextSubtle => fg(0xA998B5, 0x74667E),
-        // Brand anchor; used for marks, never for body text.
-        Role::Identity => fg(0x8E3DFF, 0x7A22EE),
+        // Coven Lavender: brand anchor; used for marks, never for body text.
+        Role::Identity => fg(0x9386D0, 0x6859AC),
         // oc-on-action on oc-action.
-        Role::Action => pair((0xFFFFFF, 0x8E3DFF), (0xFFFFFF, 0x7A22EE)),
-        Role::Focus | Role::Link => fg(0xC9A7FF, 0x6E19DA),
-        Role::Presence => fg(0xB991FF, 0x5E2A8A),
+        Role::Action => pair((0x050409, 0x9386D0), (0xFFFFFF, 0x6859AC)),
+        Role::Focus | Role::Link => fg(0x9386D0, 0x6859AC),
+        Role::Presence => fg(0x9386D0, 0x6859AC),
         // oc-text on oc-surface-3.
         Role::Selection => pair((0xF7F3FA, 0x211A2B), (0x1A1320, 0xECE3F2)),
         Role::Border => fg(0x5B4B69, 0xB9A8C4),
@@ -253,26 +253,16 @@ impl Appearance {
                 if let Some(bg) = paint.bg {
                     style = style.bg(color(bg));
                 }
-                if self.color == ColorMode::Ansi256 {
-                    if let Some(bg) = xterm256_fill_override(role, self.scheme) {
-                        style = style.bg(Color::Indexed(bg));
-                    }
-                }
             }
         }
         style
     }
 }
 
-/// Fills whose nearest xterm index loses the pair's contrast; each value is
-/// the nearest index that keeps 4.5:1 with the role's approximated text.
-fn xterm256_fill_override(role: Role, scheme: Scheme) -> Option<u8> {
-    match (role, scheme) {
-        // #8E3DFF maps to 99, where white text drops to 4.1:1; 98 keeps 4.5:1.
-        (Role::Action, Scheme::Dark) => Some(98),
-        _ => None,
-    }
-}
+// No xterm fill overrides are needed: Coven Lavender's nearest indices keep
+// every pair legible. Dark #9386D0 maps to 104 (#8787D7), 6.18:1 with #050409
+// text (232); light #6859AC maps to 61 (#5F5FAF), 5.61:1 with white (231).
+// `xterm256_approximations_keep_every_text_bearing_role_legible` guards this.
 
 /// WCAG relative luminance contrast ratio between two RGB colors.
 pub fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {

@@ -649,12 +649,12 @@ fn next_renders_with_brand_roles_and_honors_presentation_settings() {
     };
     let app = next_app(truecolor, &["hello"]);
     let buffer = draw_next(&app, 80, 24);
-    // The identity mark uses the Brand anchor.
+    // The identity mark uses the Brand anchor (Coven Lavender).
     assert!(
         buffer
             .content
             .iter()
-            .any(|cell| cell.fg == Color::Rgb(0x8E, 0x3D, 0xFF)),
+            .any(|cell| cell.fg == Color::Rgb(0x93, 0x86, 0xD0)),
         "Brand identity accent missing"
     );
     assert!(text_of(&buffer).contains("Coven · preview"));
