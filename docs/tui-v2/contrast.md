@@ -19,12 +19,12 @@ is not listed.
 | Text | the canvas | 18.64 | 17.48 | 20.03 | 17.04 |
 | TextMuted | the canvas | 11.61 | 7.08 | 11.72 | 6.39 |
 | TextSubtle | the canvas | 7.63 | 5.13 | 6.59 | 4.54 |
-| Identity | the canvas | 4.15 | 6.15 | 4.87 | 6.04 |
-| Action | its own fill | 4.93 | 6.38 | 4.52 | 6.04 |
-| Focus | the canvas | 10.17 | 7.19 | 10.93 | 8.51 |
-| Presence | the canvas | 8.33 | 9.31 | 7.37 | 11.44 |
+| Identity | the canvas | 6.38 | 5.60 | 6.18 | 5.61 |
+| Action | its own fill | 6.38 | 5.81 | 6.18 | 5.61 |
+| Focus | the canvas | 6.38 | 5.60 | 6.18 | 5.61 |
+| Presence | the canvas | 6.38 | 5.60 | 6.18 | 5.61 |
 | Selection | its own fill | 15.36 | 14.54 | 15.13 | 14.69 |
-| Link | the canvas | 10.17 | 7.19 | 10.93 | 8.51 |
+| Link | the canvas | 6.38 | 5.60 | 6.18 | 5.61 |
 | Verified | its own fill | 10.59 | 6.11 | 10.04 | 6.46 |
 | Pending | its own fill | 11.12 | 7.10 | 12.43 | 6.58 |
 | Blocked | its own fill | 9.86 | 8.07 | 9.74 | 8.92 |

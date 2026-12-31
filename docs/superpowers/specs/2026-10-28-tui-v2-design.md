@@ -186,22 +186,25 @@ text; UI clearing cannot promise erasure of those copies.
 
 ## Brand reconciliation
 
-Canonical Brand profile `1.0.0` is pinned in the capability matrix. Its anchor is
-`#8E3DFF`; `theme_colors.rs` and `COVEN.md` describe historical `#8B5CF6` as the
-brand default. This baseline resolves semantic precedence in favor of the canonical
-profile. It does not recolor Classic or edit generated artifacts.
+Canonical Brand profile `1.0.0` is pinned in the capability matrix. Since
+2026-12-31 the brand anchor is Coven Lavender, `#9386D0` on dark surfaces and
+`#6859AC` on light ones (OpenCoven/ui `globals.css`); the earlier electric violet
+anchor `#8E3DFF` and its `#7A22EE` / `#6E19DA` / `#C9A7FF` / `#B991FF` relatives are
+retired. `theme_colors.rs` describes historical `#8B5CF6` as the Classic default.
+This baseline resolves semantic precedence in favor of the canonical profile. It
+does not recolor Classic or edit generated artifacts.
 
 | Terminal role | Canonical dark / light reference | #409 implementation rule |
 |---|---|---|
-| Identity accent | `#8E3DFF` brand anchor | Restrained accents; not universal body-text or selection foreground |
-| Action | `oc-action` `#8E3DFF` / `#7A22EE` | Use role-appropriate foreground/background pairs; keep contrast-tested alternatives |
-| Focus | `#C9A7FF` / `#6E19DA` | Visible marker and text/bold/underline fallback; not color alone |
-| Presence | `#B991FF` / `#5E2A8A` | Label connected/live; no implied authorization |
+| Identity accent | `#9386D0` / `#6859AC` Coven Lavender | Restrained accents; not universal body-text or selection foreground |
+| Action | `oc-action` `#9386D0` with `#050409` text / `#6859AC` with `#FFFFFF` text | Use role-appropriate foreground/background pairs; keep contrast-tested alternatives |
+| Focus | `#9386D0` / `#6859AC` | Visible marker and text/bold/underline fallback; not color alone |
+| Presence | `#9386D0` / `#6859AC` | Label connected/live; no implied authorization |
 | Text and hierarchy | `oc-text`, muted, subtle and surface roles | Legible neutrals; preserve terminal default background option |
 | Verified/pending/blocked/evidence | Profile semantic state pairs | Text/shape labels; unknown remains explicit neutral evidence state |
 
 The existing palette also has action `#A78BFA`, info `#C4B5FD`, deuteranopia,
-light/dark and named themes. Do not globally replace violet literals or remove
+light/dark and named themes. Do not globally replace Classic's palette literals or remove
 accessibility palettes. Web contrast pairs assume known RGB backgrounds; terminal
 ANSI/256-color palettes and transparency require separate validation. Preserve
 terminal-owned fonts. The canonical mark is SVG-only (`web/assets/mark.svg`), and no terminal

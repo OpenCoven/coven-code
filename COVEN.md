@@ -80,7 +80,10 @@ Add new `/slash` commands by implementing the `SlashCommand` trait and registeri
 ### 5. TUI theme — `src-rust/crates/tui/src/theme_colors.rs`
 
 Target OpenCoven brand palette:
-- Primary: `#8B5CF6` (violet-500)
+- Primary: Coven Lavender, `#9386D0` on dark surfaces and `#6859AC` on light
+  ones (text on it: `#050409` dark, `#FFFFFF` light). The Classic default still
+  ships `#8B5CF6` (violet-500); electric violet `#8E3DFF` and its relatives are
+  retired, so do not reintroduce them.
 - Accent: `#EC4899` (pink-500)
 - Background/surface: existing dark palette
 
